@@ -158,6 +158,7 @@ def main(
     keep_all_ckpts: bool,
     vector_db_path: str | None,
     db_cutoff: str | int | None,
+    max_f2p_nbrs: int,
     eval_live: bool = True,
     resume_save_mins: float,
     eval_splits: list[str],
@@ -184,8 +185,7 @@ def main(
     run_name: str | None,
     wandb_disabled: bool,
     out_root: str,
-    db_cutoff_us: int | None = None,
-    max_seconds: float | None = None,
+    max_seconds: float | None,
 ) -> None:
     params = dict(locals())
 
@@ -464,7 +464,7 @@ def main(
         timeout_per_item=timeout_per_item,
         vector_db_path=vector_db_path,
         db_cutoff=db_cutoff,
-        db_cutoff_us=db_cutoff_us,
+        max_f2p_nbrs=max_f2p_nbrs,
     )
     total_items = total_steps * total_bs
     stream_items = train_ds.num_items
@@ -562,7 +562,7 @@ def main(
                         context_seed=_member_seed(member),
                         vector_db_path=eval_vector_db_path,
                         db_cutoff=db_cutoff,
-                        db_cutoff_us=db_cutoff_us,
+                        max_f2p_nbrs=max_f2p_nbrs,
                         global_rank=rank,
                         local_rank=local_rank,
                         world_size=world_size,

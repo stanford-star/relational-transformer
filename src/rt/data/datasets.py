@@ -1,6 +1,7 @@
 import json
 import math
 import random
+from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 
@@ -10,19 +11,26 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from rt.data.resolve import get_column_index, read_meta, resolve_pre_dir
-from rt.rustler import MAX_F2P_NBRS, Sampler
+from rt.rustler import Sampler
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-def _resolve_cutoff(
-    db_cutoff, db_cutoff_us: int | None, db_name: str, pre_dir: str
-) -> int | None:
-    if db_cutoff_us is not None:
-        return db_cutoff_us
+def _resolve_cutoff(db_cutoff, db_name: str, pre_dir: str) -> int | None:
     if db_cutoff is None:
         return None
     if isinstance(db_cutoff, int):
         return db_cutoff * 1_000_000
-    return _split_timestamps(db_name, pre_dir)[db_cutoff] * 1_000_000
+    if db_cutoff in ("val", "test"):
+        return _split_timestamps(db_name, pre_dir)[db_cutoff] * 1_000_000
+    dt = datetime.fromisoformat(db_cutoff)
+    dt = (
+        dt.replace(tzinfo=timezone.utc)
+        if dt.tzinfo is None
+        else dt.astimezone(timezone.utc)
+    )
+    delta = dt - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _epoch_utc(ts) -> int:
@@ -51,7 +59,7 @@ def _split_timestamps(db_name: str, pre_dir: str) -> dict[str, int]:
     }
 
 
-def process_batch(tup, d_text):
+def process_batch(tup, d_text, max_f2p_nbrs: int):
     out = dict(tup)
     seq_len = out.pop("seq_len")
 
@@ -78,7 +86,7 @@ def process_batch(tup, d_text):
     out["seed_node_idxs"] = out["seed_node_idxs"].view(-1, seq_len)
     out["bfs_depths"] = out["bfs_depths"].view(-1, seq_len)
 
-    out["f2p_nbr_idxs"] = out["f2p_nbr_idxs"].view(-1, seq_len, MAX_F2P_NBRS)
+    out["f2p_nbr_idxs"] = out["f2p_nbr_idxs"].view(-1, seq_len, max_f2p_nbrs)
     out["number_values"] = out["number_values"].view(-1, seq_len, 1)
     out["datetime_values"] = out["datetime_values"].view(-1, seq_len, 1)
     out["text_values"] = out["text_values"].view(-1, seq_len, d_text)
@@ -113,7 +121,7 @@ class RustlerDataset:
         timeout_per_item,
         vector_db_path: str | None,
         db_cutoff: str | int | None,
-        db_cutoff_us: int | None = None,
+        max_f2p_nbrs: int,
     ):
         pre_dir = resolve_pre_dir(pre_dir)
         if vector_db_path is not None:
@@ -171,9 +179,7 @@ class RustlerDataset:
                         pass
                 drop_column_indices.append(drop_indices)
 
-                cutoff_timestamps.append(
-                    _resolve_cutoff(db_cutoff, db_cutoff_us, db_name, pre_dir)
-                )
+                cutoff_timestamps.append(_resolve_cutoff(db_cutoff, db_name, pre_dir))
 
                 dataset_tuples.append((db_name, table_name, node_idx_offset, num_nodes))
             except Exception as e:
@@ -218,13 +224,15 @@ class RustlerDataset:
             legacy_boolean=legacy_boolean,
             timeout_per_item=timeout_per_item,
             vector_db_path=vector_db_path,
+            max_f2p_nbrs=max_f2p_nbrs,
         )
         self.num_items = self.sampler.num_items
 
         self.d_text = d_text
+        self.max_f2p_nbrs = max_f2p_nbrs
 
     def _process_batch(self, tup):
-        return process_batch(tup, self.d_text)
+        return process_batch(tup, self.d_text, self.max_f2p_nbrs)
 
 
 class TrainDataset(RustlerDataset, IterableDataset):
@@ -253,8 +261,8 @@ class TrainDataset(RustlerDataset, IterableDataset):
         timeout_per_item,
         vector_db_path: str | None,
         db_cutoff: str | int | None,
+        max_f2p_nbrs: int,
         start_step: int = 0,
-        db_cutoff_us: int | None = None,
     ):
         RustlerDataset.__init__(
             self,
@@ -281,7 +289,7 @@ class TrainDataset(RustlerDataset, IterableDataset):
             timeout_per_item=timeout_per_item,
             vector_db_path=vector_db_path,
             db_cutoff=db_cutoff,
-            db_cutoff_us=db_cutoff_us,
+            max_f2p_nbrs=max_f2p_nbrs,
         )
         self.train_ctx_size_list = train_ctx_size_list
         self.seed = random.Random(seed).getrandbits(64)

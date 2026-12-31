@@ -87,6 +87,7 @@ def jobs(*, ckpt: str, grid_stem: str, task_list: list[tuple[str, str]]) -> list
                     "context_seed": 0,
                     "vector_db_path": None,
                     "db_cutoff": None,
+                    "max_f2p_nbrs": 5,
                     "lcs_bw_pl_grid": LCS_BW_PL_GRID,
                     "val_ensemble_size": VAL_ENSEMBLE_SIZE,
                     "test_ensemble_size": 1,

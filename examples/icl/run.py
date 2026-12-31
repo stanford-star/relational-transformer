@@ -28,6 +28,7 @@ def main(
     prefetch_factor: int,
     mmap_populate: bool,
     db_cutoff: str | int | None,
+    max_f2p_nbrs: int,
     ckpt: str,
 ) -> None:
     out = Path(out_dir).expanduser()
@@ -82,6 +83,7 @@ def main(
             mmap_populate=mmap_populate,
             vector_db_path=None,
             db_cutoff=db_cutoff,
+            max_f2p_nbrs=max_f2p_nbrs,
         )
         ((_t, _ctx, labels, preds_by_prefix, _nl, node_idxs),) = list(
             ev.evaluate_raw([(model, "")], [ctx_size], with_node_idxs=True)

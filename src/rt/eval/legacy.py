@@ -30,6 +30,7 @@ def run(
     mmap_populate: bool,
     vector_db_path: str | None,
     db_cutoff: str | None,
+    max_f2p_nbrs: int,
 ) -> dict:
     """``model_for_task(task) -> nn.Module`` supplies the (possibly per-task)
     legacy checkpoint, already on-device in bf16."""
@@ -66,6 +67,7 @@ def run(
             prefetch_factor=prefetch_factor,
             vector_db_path=vector_db_path,
             db_cutoff=db_cutoff,
+            max_f2p_nbrs=max_f2p_nbrs,
             legacy_boolean=True,
         )
         for _task, _ctx, labels, preds_by_prefix, _nl, node_idxs in ev.evaluate_raw(

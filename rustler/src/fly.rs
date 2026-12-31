@@ -46,8 +46,6 @@ unsafe fn alloc_zeroed_vec<T>(len: usize) -> Vec<T> {
     unsafe { Vec::from_raw_parts(ptr as *mut T, len, len) }
 }
 
-pub const MAX_F2P_NBRS: usize = 16;
-
 fn fmt_thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -98,6 +96,8 @@ const DEADLINE_CHECK_EVERY: usize = 1024;
 
 const DRAW_BUDGET: usize = 2;
 
+const MISSING_TARGET_CELL: usize = usize::MAX;
+
 struct Vecs {
     node_idxs: Vec<i32>,
     f2p_nbr_idxs: Vec<i32>,
@@ -141,11 +141,11 @@ struct Slices<'a> {
 }
 
 impl Vecs {
-    fn new(bs: usize, seq_len: usize, d_text: usize) -> Self {
+    fn new(bs: usize, seq_len: usize, d_text: usize, max_f2p_nbrs: usize) -> Self {
         let l = bs * seq_len;
         Self {
             node_idxs: vec![-1; l],
-            f2p_nbr_idxs: vec![-1; l * MAX_F2P_NBRS],
+            f2p_nbr_idxs: vec![-1; l * max_f2p_nbrs],
             table_name_idxs: vec![0; l],
             col_name_idxs: vec![0; l],
             class_value_idxs: vec![-1; l],
@@ -170,10 +170,11 @@ impl Vecs {
         &mut self,
         seq_len: usize,
         d_text: usize,
+        max_f2p_nbrs: usize,
     ) -> impl Iterator<Item = Slices<'_>> {
         izip!(
             self.node_idxs.chunks_exact_mut(seq_len),
-            self.f2p_nbr_idxs.chunks_exact_mut(seq_len * MAX_F2P_NBRS),
+            self.f2p_nbr_idxs.chunks_exact_mut(seq_len * max_f2p_nbrs),
             self.table_name_idxs.chunks_exact_mut(seq_len),
             self.col_name_idxs.chunks_exact_mut(seq_len),
             self.class_value_idxs.chunks_exact_mut(seq_len),
@@ -390,6 +391,7 @@ pub struct Sampler {
     step: u64,
     stride: u64,
     d_text: usize,
+    max_f2p_nbrs: usize,
 
     shuffle_seed: u64,
 
@@ -445,6 +447,7 @@ impl Sampler {
         legacy_boolean: bool,
         timeout_per_item: f64,
         vector_db_path: Option<String>,
+        max_f2p_nbrs: usize,
     ) -> Self {
         py.allow_threads(|| {
             Self::new_impl(
@@ -474,6 +477,7 @@ impl Sampler {
                 legacy_boolean,
                 timeout_per_item,
                 vector_db_path,
+                max_f2p_nbrs,
             )
         })
     }
@@ -511,19 +515,27 @@ impl Sampler {
     ) -> PyResult<Vec<PyObject>> {
         let bs = node_idxs.len();
         let table_name = &self.dataset_tuples[dataset_idx].1;
-        let mut vecs = Vecs::new(bs, ctx_size, self.d_text);
+        let mut vecs = Vecs::new(bs, ctx_size, self.d_text, self.max_f2p_nbrs);
 
         py.allow_threads(|| {
-            vecs.chunks_exact_mut(ctx_size, self.d_text)
+            let timeout = Duration::from_secs_f64(self.timeout_per_item);
+            vecs.chunks_exact_mut(ctx_size, self.d_text, self.max_f2p_nbrs)
                 .enumerate()
                 .par_bridge()
-                .for_each(|(i, slices)| {
+                .for_each(|(i, mut slices)| {
                     let item = Item {
                         dataset_idx: dataset_idx as i32,
                         node_idx: node_idxs[i],
                         table_name: table_name.clone(),
                     };
-                    self.seq(&item, i, slices, 0, ctx_size);
+                    let deadline = Instant::now() + timeout;
+                    self.seq_build(&item, &mut slices, 0, ctx_size, deadline, true)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "batch_for_nodes_py failed for node {}: {e:?}",
+                                item.node_idx
+                            )
+                        });
                 });
         });
 
@@ -550,6 +562,11 @@ impl Sampler {
     #[getter]
     fn d_text(&self) -> usize {
         self.d_text
+    }
+
+    #[getter]
+    fn max_f2p_nbrs(&self) -> usize {
+        self.max_f2p_nbrs
     }
 }
 
@@ -582,6 +599,7 @@ impl Sampler {
         legacy_boolean: bool,
         timeout_per_item: f64,
         vector_db_path: Option<String>,
+        max_f2p_nbrs: usize,
     ) -> Self {
         let embedder_ref = embedder;
 
@@ -765,6 +783,11 @@ impl Sampler {
             !prefer_latest_list.is_empty(),
             "prefer_latest_list must be non-empty"
         );
+        assert!(
+            max_f2p_nbrs >= 1,
+            "max_f2p_nbrs must be >= 1, got {}",
+            max_f2p_nbrs
+        );
         let mut sampler = Self {
             global_rank,
             local_rank,
@@ -780,6 +803,7 @@ impl Sampler {
             step: 0,
             stride: 1,
             d_text,
+            max_f2p_nbrs,
             shuffle_seed: StdRng::seed_from_u64(shuffle_seed).random(),
             context_seed: StdRng::seed_from_u64(context_seed).random(),
             target_columns,
@@ -987,7 +1011,7 @@ impl Sampler {
         match batch_idx {
             Some(idx) => {
                 let offset = self.global_rank * bs + idx * bs * self.world_size;
-                let mut vecs = Vecs::new(bs, ctx_size, self.d_text);
+                let mut vecs = Vecs::new(bs, ctx_size, self.d_text, self.max_f2p_nbrs);
 
                 for (i, m) in vecs.batch_mask.iter_mut().enumerate() {
                     *m = offset + i < self.items.len();
@@ -995,7 +1019,7 @@ impl Sampler {
 
                 let timeout = Duration::from_secs_f64(self.timeout_per_item);
                 let timed_out: Vec<bool> = vecs
-                    .chunks_exact_mut(ctx_size, self.d_text)
+                    .chunks_exact_mut(ctx_size, self.d_text, self.max_f2p_nbrs)
                     .enumerate()
                     .map(|(i, mut slices)| {
                         let j = offset + i;
@@ -1007,7 +1031,7 @@ impl Sampler {
                         let item = &self.items[j];
                         let deadline = Instant::now() + timeout;
                         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                            || self.seq_build(item, &mut slices, 0, ctx_size, deadline),
+                            || self.seq_build(item, &mut slices, 0, ctx_size, deadline, true),
                         ));
                         let reason = match caught {
                             Ok(Ok(())) => return false,
@@ -1037,7 +1061,7 @@ impl Sampler {
                     (self.context_seed + step).wrapping_add(0xE0E0_E0E0_E0E0_E0E0),
                 );
 
-                let mut vecs = Vecs::new(bs, ctx_size, self.d_text);
+                let mut vecs = Vecs::new(bs, ctx_size, self.d_text, self.max_f2p_nbrs);
 
                 vecs.batch_mask.iter_mut().for_each(|m| *m = true);
 
@@ -1046,7 +1070,7 @@ impl Sampler {
                     .map(|_| rng.random_range(0..self.items.len()))
                     .collect();
 
-                vecs.chunks_exact_mut(ctx_size, self.d_text)
+                vecs.chunks_exact_mut(ctx_size, self.d_text, self.max_f2p_nbrs)
                     .enumerate()
                     .for_each(|(i, slices)| {
                         let j = self.global_rank * bs + i;
@@ -1075,7 +1099,7 @@ impl Sampler {
         loop {
             let deadline = Instant::now() + timeout;
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.seq_build(current_item, &mut slices, step, ctx_len, deadline)
+                self.seq_build(current_item, &mut slices, step, ctx_len, deadline, false)
             }));
             match caught {
                 Ok(Ok(())) => break,
@@ -1111,6 +1135,7 @@ impl Sampler {
         step: u64,
         ctx_len: usize,
         deadline: Instant,
+        allow_missing_target: bool,
     ) -> Result<(), BuildError> {
         check_deadline(deadline);
         let db_name = &self.dataset_tuples[item.dataset_idx as usize].0;
@@ -1127,28 +1152,31 @@ impl Sampler {
             .iter()
             .position(|&col_idx| i32::from(col_idx) == target_column)
         {
-            Some(i) => i,
-            None => return Err(BuildError::MissingTargetCol),
-        };
-
-        let target_value_is_nan = {
-            let sem = &target_node.sem_types[target_cell_i];
-            match sem {
-                ArchivedSemType::Number => {
-                    f32::from(target_node.number_values[target_cell_i]).is_nan()
+            Some(i) => {
+                let is_nan = match &target_node.sem_types[i] {
+                    ArchivedSemType::Number => f32::from(target_node.number_values[i]).is_nan(),
+                    ArchivedSemType::DateTime => f32::from(target_node.datetime_values[i]).is_nan(),
+                    ArchivedSemType::Boolean => f32::from(target_node.boolean_values[i]).is_nan(),
+                    ArchivedSemType::Text => false,
+                };
+                if is_nan {
+                    if allow_missing_target {
+                        MISSING_TARGET_CELL
+                    } else {
+                        return Err(BuildError::NanTargetValue);
+                    }
+                } else {
+                    i
                 }
-                ArchivedSemType::DateTime => {
-                    f32::from(target_node.datetime_values[target_cell_i]).is_nan()
+            }
+            None => {
+                if allow_missing_target {
+                    MISSING_TARGET_CELL
+                } else {
+                    return Err(BuildError::MissingTargetCol);
                 }
-                ArchivedSemType::Boolean => {
-                    f32::from(target_node.boolean_values[target_cell_i]).is_nan()
-                }
-                ArchivedSemType::Text => false,
             }
         };
-        if target_value_is_nan {
-            return Err(BuildError::NanTargetValue);
-        }
 
         let step_seed: u64 = StdRng::seed_from_u64(self.context_seed + step).random();
         let item_seed: u64 = dataset
@@ -1621,6 +1649,39 @@ impl Sampler {
         seed_node_idx: i32,
         bfs_depth: i32,
     ) {
+        if cell_i == MISSING_TARGET_CELL {
+            slices.node_idxs[*seq_i] = node.node_idx.into();
+            assert!(
+                node.f2p_nbr_idxs.len() <= self.max_f2p_nbrs,
+                "node {} has {} f2p neighbors, exceeding max_f2p_nbrs={}",
+                i32::from(node.node_idx),
+                node.f2p_nbr_idxs.len(),
+                self.max_f2p_nbrs,
+            );
+            for (j, f2p_nbr_idx) in node.f2p_nbr_idxs.iter().enumerate() {
+                slices.f2p_nbr_idxs[*seq_i * self.max_f2p_nbrs + j] = f2p_nbr_idx.into();
+            }
+            slices.table_name_idxs[*seq_i] = node.table_name_idx.into();
+            slices.col_name_idxs[*seq_i] = target_column;
+            slices.class_value_idxs[*seq_i] = -1;
+            slices.col_name_values[*seq_i * self.d_text..(*seq_i + 1) * self.d_text]
+                .copy_from_slice(get_text_emb(dataset, target_column, self.d_text));
+            slices.sem_types[*seq_i] = SemType::Number as i32;
+            slices.number_values[*seq_i] = bf16::ZERO;
+            slices.datetime_values[*seq_i] = bf16::ZERO;
+            slices.is_targets[*seq_i] = true;
+            slices.is_task_nodes[*seq_i] = true;
+            slices.is_padding[*seq_i] = false;
+            slices.timestamps[*seq_i] = match node.timestamp.as_ref() {
+                Some(ts) => (*ts).into(),
+                None => i32::MIN,
+            };
+            slices.seed_node_idxs[*seq_i] = seed_node_idx;
+            slices.bfs_depths[*seq_i] = bfs_depth;
+            *seq_i += 1;
+            return;
+        }
+
         let value_is_nan = match &node.sem_types[cell_i] {
             ArchivedSemType::Number => f32::from(node.number_values[cell_i]).is_nan(),
             ArchivedSemType::DateTime => f32::from(node.datetime_values[cell_i]).is_nan(),
@@ -1633,9 +1694,15 @@ impl Sampler {
 
         slices.node_idxs[*seq_i] = node.node_idx.into();
 
-        assert!(node.f2p_nbr_idxs.len() <= MAX_F2P_NBRS);
+        assert!(
+            node.f2p_nbr_idxs.len() <= self.max_f2p_nbrs,
+            "node {} has {} f2p neighbors, exceeding max_f2p_nbrs={}",
+            i32::from(node.node_idx),
+            node.f2p_nbr_idxs.len(),
+            self.max_f2p_nbrs,
+        );
         for (j, f2p_nbr_idx) in node.f2p_nbr_idxs.iter().enumerate() {
-            slices.f2p_nbr_idxs[*seq_i * MAX_F2P_NBRS + j] = f2p_nbr_idx.into();
+            slices.f2p_nbr_idxs[*seq_i * self.max_f2p_nbrs + j] = f2p_nbr_idx.into();
         }
 
         slices.table_name_idxs[*seq_i] = node.table_name_idx.into();
@@ -1848,7 +1915,8 @@ fn extend_with_seed_bfs(
 
         if bfs_node_idx != target_node_idx
             && node.is_task_node
-            && !node_quotable_us(dataset, bfs_node_idx, target_node_idx, target_bound)
+            && (!node_quotable_us(dataset, bfs_node_idx, target_node_idx, target_bound)
+                || seed_label_missing(node, target_column))
         {
             continue;
         }
@@ -2162,6 +2230,7 @@ pub fn main(cli: Cli) {
         false,
         1.0,
         None,
+        5,
     );
     println!("Sampler loaded in {:?}", tic.elapsed());
 

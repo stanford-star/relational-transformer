@@ -44,6 +44,7 @@ def job(
             "context_seed": 0,
             "vector_db_path": None,
             "db_cutoff": None,
+            "max_f2p_nbrs": 5,
             "ctx_size_list": ctx_size_list,
             "lcs_bw_pl_grid": lcs_bw_pl_grid,
             "val_ensemble_size": 1,

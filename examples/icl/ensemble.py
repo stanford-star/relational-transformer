@@ -56,6 +56,7 @@ def jobs(
                         "prefetch_factor": 2,
                         "mmap_populate": True,
                         "db_cutoff": None,
+                        "max_f2p_nbrs": 5,
                         "ckpt": ckpt,
                     },
                 )

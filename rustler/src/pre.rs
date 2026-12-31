@@ -8,7 +8,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rkyv::rancor::Error;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::io::BufWriter;
@@ -34,11 +34,10 @@ struct Table {
     pcol_name: Option<String>,
     fcol_name_to_ptable_name: HashMap<String, String>,
     tcol_name: Option<String>,
-    hide_time_col: bool,
+    target_col: Option<String>,
     label_time_col: Option<String>,
     seed_col: Option<String>,
-    unquotable: bool,
-    always_quotable: bool,
+    skip_cols: HashSet<String>,
     node_idx_offset: i64,
 }
 
@@ -102,12 +101,6 @@ struct TaskManifest {
     label_time_col: Option<String>,
     #[serde(default)]
     seed_col: Option<String>,
-    #[serde(default)]
-    hide_time_col: bool,
-    #[serde(default)]
-    unquotable_splits: Vec<String>,
-    #[serde(default)]
-    always_quotable_splits: Vec<String>,
 
     #[serde(default)]
     remove_columns: Vec<(String, String)>,
@@ -420,11 +413,25 @@ struct ReadSpec {
     pcol_name: Option<String>,
     fcol_name_to_ptable_name: HashMap<String, String>,
     tcol_name: Option<String>,
-    hide_time_col: bool,
+    target_col: Option<String>,
     label_time_col: Option<String>,
     seed_col: Option<String>,
-    unquotable: bool,
-    always_quotable: bool,
+    skip_cols: HashSet<String>,
+}
+
+fn is_cell_missing(df: &DataFrame, col_name: &str, r: usize) -> bool {
+    let Ok(col) = df.column(col_name) else {
+        return true;
+    };
+    let Ok(val) = col.get(r) else {
+        return true;
+    };
+    match val {
+        AnyValue::Null => true,
+        AnyValue::Float32(v) => v.is_nan(),
+        AnyValue::Float64(v) => v.is_nan(),
+        _ => false,
+    }
 }
 
 fn split_rank(t: &TableType) -> u8 {
@@ -465,11 +472,10 @@ pub fn main(cli: Cli) {
             pcol_name: spec.pkey,
             fcol_name_to_ptable_name: spec.fkeys,
             tcol_name: spec.time_col,
-            hide_time_col: false,
+            target_col: None,
             label_time_col: None,
             seed_col: None,
-            unquotable: false,
-            always_quotable: false,
+            skip_cols: HashSet::new(),
         });
     }
     db_specs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -492,10 +498,7 @@ pub fn main(cli: Cli) {
             if tm.task_type.as_deref() == Some("recommendation") {
                 continue;
             }
-            if tm.label_time_col.is_some()
-                || !tm.unquotable_splits.is_empty()
-                || !tm.always_quotable_splits.is_empty()
-            {
+            if tm.label_time_col.is_some() {
                 has_explicit_label_times = true;
             }
             if tm.seed_col.is_some() {
@@ -503,6 +506,12 @@ pub fn main(cli: Cli) {
             }
             let task_name = task_dir.file_name().unwrap().to_str().unwrap().to_string();
             let fkeys = tm.fkeys();
+            let skip_cols: HashSet<String> = tm
+                .remove_columns
+                .iter()
+                .filter(|(tbl, _)| tbl == &task_name)
+                .map(|(_, c)| c.clone())
+                .collect();
             let mut splits: Vec<&str> = Vec::new();
             for (stem, table_type) in [
                 ("train", TableType::Train),
@@ -519,11 +528,10 @@ pub fn main(cli: Cli) {
                         pcol_name: None,
                         fcol_name_to_ptable_name: fkeys.clone(),
                         tcol_name: tm.time_col.clone(),
-                        hide_time_col: tm.hide_time_col,
+                        target_col: tm.target_col.clone(),
                         label_time_col: tm.label_time_col.clone(),
                         seed_col: tm.seed_col.clone(),
-                        unquotable: tm.unquotable_splits.iter().any(|s| s == stem),
-                        always_quotable: tm.always_quotable_splits.iter().any(|s| s == stem),
+                        skip_cols: skip_cols.clone(),
                     });
                 }
             }
@@ -621,11 +629,10 @@ pub fn main(cli: Cli) {
                 pcol_name,
                 fcol_name_to_ptable_name,
                 tcol_name,
-                hide_time_col: spec.hide_time_col,
+                target_col: spec.target_col,
                 label_time_col: spec.label_time_col,
                 seed_col: spec.seed_col,
-                unquotable: spec.unquotable,
-                always_quotable: spec.always_quotable,
+                skip_cols: spec.skip_cols,
                 node_idx_offset: num_rows_sum,
             },
         );
@@ -680,7 +687,7 @@ pub fn main(cli: Cli) {
             let cname = col.name().as_str();
             let hidden = table.label_time_col.as_deref() == Some(cname)
                 || table.seed_col.as_deref() == Some(cname)
-                || (table.hide_time_col && table.tcol_name.as_deref() == Some(cname));
+                || table.skip_cols.contains(cname);
             if hidden {
                 table.col_stats.push(ColStat {
                     mean: 0.0,
@@ -831,10 +838,12 @@ pub fn main(cli: Cli) {
             timestamps_us[idx] = ts_us;
             label_times_us[idx] = if table_type == &TableType::Db {
                 ts_us
-            } else if table.unquotable {
+            } else if table
+                .target_col
+                .as_deref()
+                .is_some_and(|tc| is_cell_missing(&table.df, tc, r))
+            {
                 i64::MAX
-            } else if table.always_quotable {
-                i64::MIN
             } else if let Some(ltcol) = table.label_time_col.as_deref() {
                 read_timestamp_us(&table.df, ltcol, r).unwrap_or(i64::MAX)
             } else {
@@ -871,7 +880,7 @@ pub fn main(cli: Cli) {
 
             let col_is_hidden = table.label_time_col.as_deref() == Some(col.name().as_str())
                 || table.seed_col.as_deref() == Some(col.name().as_str())
-                || (table.hide_time_col && table.tcol_name.as_deref() == Some(col.name().as_str()));
+                || table.skip_cols.contains(col.name().as_str());
             if col_is_hidden {
                 pbar.inc(col.len() as u64);
                 continue;

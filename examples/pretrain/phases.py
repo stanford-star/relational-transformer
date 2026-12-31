@@ -66,6 +66,7 @@ def phase_one(
             "keep_all_ckpts": False,
             "vector_db_path": None,
             "db_cutoff": None,
+            "max_f2p_nbrs": 5,
             "resume_save_mins": 20.0,
             "eval_splits": ["val"],
             "eval_db_task_list": "data/db-task-lists/relbench-forecast.json",
@@ -90,6 +91,7 @@ def phase_one(
             "run_name": "plurel",
             "wandb_disabled": True,
             "out_root": out_root,
+            "max_seconds": None,
         },
     )
 
@@ -158,6 +160,7 @@ def phase_two(
             "keep_all_ckpts": False,
             "vector_db_path": None,
             "db_cutoff": None,
+            "max_f2p_nbrs": 5,
             "resume_save_mins": 20.0,
             "eval_splits": ["val"],
             "eval_db_task_list": "data/db-task-lists/relbench-forecast.json",
@@ -182,6 +185,7 @@ def phase_two(
             "run_name": "plurel-join",
             "wandb_disabled": True,
             "out_root": out_root,
+            "max_seconds": None,
         },
     )
 

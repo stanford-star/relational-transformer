@@ -1,3 +1,4 @@
+import inspect
 import json
 import struct
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,7 @@ import polars as pl
 import pytest
 import torch
 import yaml
-from rt.rustler import MAX_F2P_NBRS, preprocess
+from rt.rustler import preprocess
 
 from rt.data import RustlerDataset, get_tasks
 from rt.model import RelationalTransformer
@@ -42,8 +43,8 @@ def _sample_one(
     bfs_width: int = 64,
     prefer_latest: bool = False,
     context_seed: int = 0,
-    db_cutoff: int | None = None,
-    db_cutoff_us: int | None = None,
+    db_cutoff: str | int | None = None,
+    max_f2p_nbrs: int = 5,
 ) -> dict[str, np.ndarray]:
     tasks = get_tasks(str(pre_dir), [(db_name, "task")], (split,))
     ds = RustlerDataset(
@@ -70,7 +71,7 @@ def _sample_one(
         timeout_per_item=30.0,
         vector_db_path=None,
         db_cutoff=db_cutoff,
-        db_cutoff_us=db_cutoff_us,
+        max_f2p_nbrs=max_f2p_nbrs,
     )
     info = json.loads((pre_dir / db_name / "table_info.json").read_text())
     cap = {"train": "Train", "val": "Val", "test": "Test"}[split]
@@ -87,7 +88,6 @@ def _sample_one(
 def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
     tmp_path: Path,
 ) -> None:
-    assert MAX_F2P_NBRS >= 8
     ds_dir = tmp_path / "ds"
     (ds_dir / "db").mkdir(parents=True)
     (ds_dir / "tasks" / "task").mkdir(parents=True)
@@ -136,7 +136,7 @@ def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
             "vis": [t0 + timedelta(days=5)],
             "lt": pl.Series([None], dtype=pl.Datetime("us")),
             "seed": pl.Series([33], dtype=pl.UInt64),
-            "y": [0.0],
+            "y": pl.Series([None], dtype=pl.Float64),
         }
     )
     train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
@@ -152,10 +152,9 @@ def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
                 "fkeys": {"e1": "p1", "e2": "p2", "e3": "p3"},
                 "target_col": "y",
                 "time_col": "vis",
-                "hide_time_col": True,
                 "label_time_col": "lt",
                 "seed_col": "seed",
-                "unquotable_splits": ["test"],
+                "remove_columns": [["task", "vis"]],
             }
         )
     )
@@ -164,10 +163,17 @@ def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
     preprocess(str(ds_dir), str(pre_dir), source="test")
     _write_fake_embeddings(pre_dir / "wide")
 
-    sample = _sample_one(pre_dir, "wide", "test", 0, ctx_size=128)
-    assert sample["f2p_nbr_idxs"].shape == (128, MAX_F2P_NBRS)
+    with pytest.raises(
+        BaseException, match="7 f2p neighbors, exceeding max_f2p_nbrs=5"
+    ):
+        _sample_one(pre_dir, "wide", "test", 0, ctx_size=128)
+
+    sample = _sample_one(pre_dir, "wide", "test", 0, ctx_size=128, max_f2p_nbrs=7)
+    assert sample["f2p_nbr_idxs"].shape == (128, 7)
     f2p_row = sample["f2p_nbr_idxs"][0]
     assert int((f2p_row >= 0).sum()) == 4
+    valid_f2p = sample["f2p_nbr_idxs"][~sample["is_padding"]]
+    assert int((valid_f2p >= 0).sum(axis=-1).max()) == 7
 
     col_index = json.loads((pre_dir / "wide" / "column_index.json").read_text())
     assert "vis of task" not in col_index
@@ -230,7 +236,7 @@ def test_microsecond_db_and_label_time_and_fresh_context_unquotable_test(
             "vis": [t, t + timedelta(days=10)],
             "lt": pl.Series([None, None], dtype=pl.Datetime("us")),
             "seed": pl.Series([3, 4], dtype=pl.UInt64),
-            "y": [0.0, 0.0],
+            "y": pl.Series([None, None], dtype=pl.Float64),
         }
     )
     train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
@@ -245,10 +251,9 @@ def test_microsecond_db_and_label_time_and_fresh_context_unquotable_test(
                 "entity_col": "eid",
                 "target_col": "y",
                 "time_col": "vis",
-                "hide_time_col": True,
                 "label_time_col": "lt",
                 "seed_col": "seed",
-                "unquotable_splits": ["test"],
+                "remove_columns": [["task", "vis"]],
             }
         )
     )
@@ -279,6 +284,22 @@ def test_microsecond_db_and_label_time_and_fresh_context_unquotable_test(
     assert tr_off + 0 in seen1
     assert tr_off + 1 in seen1
     assert te_off + 0 not in seen1
+
+    s1_iso = _sample_one(
+        pre_dir,
+        "micro",
+        "test",
+        1,
+        ctx_size=128,
+        db_cutoff=t.isoformat(timespec="microseconds") + "Z",
+    )
+    seen1_iso = set(s1_iso["node_idxs"][~s1_iso["is_padding"]].tolist())
+    assert ev_off + 0 in seen1_iso
+    assert ev_off + 1 in seen1_iso
+    assert ev_off + 2 not in seen1_iso
+    assert ev_off + 3 not in seen1_iso
+    assert tr_off + 0 in seen1_iso
+    assert tr_off + 1 not in seen1_iso
 
     t_utc = t.replace(tzinfo=timezone.utc)
     t_us = int(t_utc.timestamp() * 1_000_000)
@@ -321,7 +342,7 @@ def test_grouped_split_always_quotable_train_and_non_transductive_test(
                 "iid": [0, 1],
                 "cutoff": [t, t],
                 "vis": [t, t],
-                "lt": [t + timedelta(seconds=1), t + timedelta(seconds=1)],
+                "lt": [t, t],
                 "seed": pl.Series([100, 200], dtype=pl.UInt64),
                 "qfeat": [10.0, 20.0],
                 "y": [0.0, 1.0],
@@ -339,11 +360,9 @@ def test_grouped_split_always_quotable_train_and_non_transductive_test(
                     "entity_col": "iid",
                     "target_col": "y",
                     "time_col": "vis",
-                    "hide_time_col": True,
                     "label_time_col": "lt",
                     "seed_col": "seed",
-                    "unquotable_splits": ["test"],
-                    "always_quotable_splits": ["train"],
+                    "remove_columns": [["task", "vis"]],
                 }
             )
         )
@@ -375,7 +394,7 @@ def test_grouped_split_always_quotable_train_and_non_transductive_test(
             "lt": pl.Series([None], dtype=pl.Datetime("us")),
             "seed": pl.Series([300], dtype=pl.UInt64),
             "qfeat": [30.0],
-            "y": [0.0],
+            "y": pl.Series([None], dtype=pl.Float64),
         }
     )
     row_b = pl.DataFrame(
@@ -386,7 +405,7 @@ def test_grouped_split_always_quotable_train_and_non_transductive_test(
             "lt": pl.Series([None], dtype=pl.Datetime("us")),
             "seed": pl.Series([400], dtype=pl.UInt64),
             "qfeat": [40.0],
-            "y": [0.0],
+            "y": pl.Series([None], dtype=pl.Float64),
         }
     )
     alone = build_and_sample(row_a, 0, "alone")
@@ -453,9 +472,9 @@ def test_val_timestamp_pre_freeze_stats_and_ensure_emittable(tmp_path: Path) -> 
                     "entity_col": "iid",
                     "target_col": "y",
                     "time_col": "vis",
-                    "hide_time_col": True,
                     "label_time_col": "lt",
                     "seed_col": "seed",
+                    "remove_columns": [["task", "vis"]],
                 }
             )
         )
@@ -493,6 +512,13 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
             "y": [0.0, 1.0],
         }
     ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "iid": [0],
+            "ts": [t0 + timedelta(days=3)],
+            "y": pl.Series([None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
     (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
         yaml.safe_dump(
             {
@@ -511,21 +537,18 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
     _write_fake_embeddings(pre_dir / "legacy")
     for sidecar in ("timestamps_us.bin", "label_times_us.bin", "node_seeds.bin"):
         (pre_dir / "legacy" / sidecar).unlink(missing_ok=True)
-    sample = _sample_one(pre_dir, "legacy", "train", 1, ctx_size=32)
-    assert sample["f2p_nbr_idxs"].shape == (32, MAX_F2P_NBRS)
+    sample = _sample_one(pre_dir, "legacy", "train", 1, ctx_size=32, max_f2p_nbrs=5)
+    assert sample["f2p_nbr_idxs"].shape == (32, 5)
     assert not sample["is_padding"][0]
 
-    for repo in ("stanford-star/rt-j", "stanford-star/rt-plurel"):
-        try:
-            net = RelationalTransformer.from_pretrained(
-                repo, device="cpu", compile=False
-            )
-        except (OSError, ValueError) as e:
-            pytest.skip(f"checkpoint {repo} unavailable offline: {e}")
-        assert net.d_model == 512
-        assert len(net.blocks) == 12
-        net = net.eval().to(torch.bfloat16)
-        tasks = get_tasks(str(pre_dir), [("legacy", "task")], ("train",))
+    info = json.loads((pre_dir / "legacy" / "table_info.json").read_text())
+    node_idx = info["task:Train"]["node_idx_offset"] + 1
+    test_node_idx = info["task:Test"]["node_idx_offset"]
+    tasks = get_tasks(str(pre_dir), [("legacy", "task")], ("train",))
+    test_tasks = get_tasks(str(pre_dir), [("legacy", "task")], ("test",))
+    batches = {}
+    test_batch_5 = None
+    for width in (5, 8, 16):
         ds = RustlerDataset(
             tasks=tasks,
             pre_dir=str(pre_dir),
@@ -550,17 +573,157 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
             timeout_per_item=30.0,
             vector_db_path=None,
             db_cutoff=None,
+            max_f2p_nbrs=width,
         )
-        info = json.loads((pre_dir / "legacy" / "table_info.json").read_text())
-        node_idx = info["task:Train"]["node_idx_offset"] + 1
-        batch_wide = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, 32))
-        batch_narrow = dict(batch_wide)
-        batch_narrow["f2p_nbr_idxs"] = batch_wide["f2p_nbr_idxs"][:, :, :5].clone()
+        batch = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, 32))
+        assert batch["f2p_nbr_idxs"].shape == (1, 32, width)
+        batches[width] = batch
+        if width == 5:
+            ds_test = RustlerDataset(
+                tasks=test_tasks,
+                pre_dir=str(pre_dir),
+                global_rank=0,
+                local_rank=0,
+                world_size=1,
+                local_ctx_size_list=[32],
+                bfs_width_list=[64],
+                num_walks=200,
+                walk_length=10,
+                prefer_latest_list=[False],
+                mask_prob_max=0.0,
+                embedder="all-MiniLM-L12-v2",
+                d_text=384,
+                shuffle_seed=0,
+                context_seed=0,
+                items_per_task=-1,
+                quiet=True,
+                ignore_data_errors=False,
+                mmap_populate=False,
+                legacy_boolean=False,
+                timeout_per_item=30.0,
+                vector_db_path=None,
+                db_cutoff=None,
+                max_f2p_nbrs=5,
+            )
+            test_batch_5 = ds_test._process_batch(
+                ds_test.sampler.batch_for_nodes_py([test_node_idx], 0, 32)
+            )
+            assert bool(test_batch_5["is_targets"][0, 0])
+            assert not bool(test_batch_5["is_padding"][0, 0])
+
+    for repo in ("stanford-star/rt-j", "stanford-star/rt-plurel"):
+        try:
+            net = RelationalTransformer.from_pretrained(
+                repo, device="cpu", compile=False
+            )
+        except (OSError, ValueError) as e:
+            pytest.skip(f"checkpoint {repo} unavailable offline: {e}")
+        assert net.d_model == 512
+        assert len(net.blocks) == 12
+        net = net.eval().to(torch.bfloat16)
         with torch.inference_mode():
-            loss_wide, yhat_wide, _, _ = net(batch_wide, return_embeddings=False)
-            loss_narrow, yhat_narrow, _, _ = net(batch_narrow, return_embeddings=False)
-        assert torch.isfinite(loss_wide)
-        torch.testing.assert_close(loss_wide, loss_narrow, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(
-            yhat_wide["number"], yhat_narrow["number"], atol=0.0, rtol=0.0
-        )
+            loss_5, yhat_5, _, _ = net(batches[5], return_embeddings=False)
+            assert torch.isfinite(loss_5)
+            for width in (8, 16):
+                loss_w, yhat_w, _, _ = net(batches[width], return_embeddings=False)
+                torch.testing.assert_close(loss_w, loss_5, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(
+                    yhat_w["number"], yhat_5["number"], atol=0.0, rtol=0.0
+                )
+            _, yhat_null, _, _ = net(test_batch_5, return_embeddings=False)
+            assert torch.isfinite(yhat_null["number"]).all()
+
+
+def test_example_jobs_match_core_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent))
+    from examples.eval.legacy import CONTEXT as legacy_context
+    from examples.eval.plan import rt_j_jobs as eval_jobs
+    from examples.finetune.run import eval_args, train_args
+    from examples.icl.run import main as icl_run_main
+    from examples.icl.tune import jobs as tune_jobs
+    from examples.pretrain.phases import rt_j_jobs as pretrain_jobs
+    from rt.eval import main as eval_main
+    from rt.eval.legacy import run as legacy_run
+    from rt.train import main as train_main
+
+    def check(fn, kwargs):
+        sig = inspect.signature(fn)
+        unknown = set(kwargs) - set(sig.parameters)
+        missing = {
+            name
+            for name, p in sig.parameters.items()
+            if name not in kwargs and p.default is inspect.Parameter.empty
+        }
+        assert not unknown, f"{fn.__qualname__}: unknown {unknown}"
+        assert not missing, f"{fn.__qualname__}: missing {missing}"
+
+    for job in pretrain_jobs():
+        check(train_main, job.args)
+    for job in eval_jobs():
+        check(eval_main, job.args)
+    monkeypatch.setenv("RT_PRE_DIR", "/tmp/pre")
+    monkeypatch.setenv("RT_OUT_ROOT", "/tmp/out")
+    for job in tune_jobs(
+        ckpt="stanford-star/rt-j",
+        grid_stem="tune-rt-j--{db}--{table}",
+        task_list=[("rel-f1", "driver-dnf")],
+    ):
+        check(eval_main, job.args)
+    check(
+        legacy_run,
+        {
+            "model_for_task": lambda _: None,
+            "out_dir": "o",
+            "pre_dir": "p",
+            "db_task_list": "l",
+            **legacy_context,
+        },
+    )
+    assert "max_f2p_nbrs" in inspect.signature(icl_run_main).parameters
+    check(
+        train_main,
+        train_args(
+            task_type="clf",
+            load_ckpt_path=None,
+            db="d",
+            task="t",
+            train_splits=["train"],
+            pre_dir="p",
+            tokens_per_gpu=2**17,
+            num_workers=2,
+            eval_num_workers=2,
+            total_steps=100,
+            early_stop_after_steps=None,
+            eval_freq=None,
+            eval_splits=[],
+            eval_rows=1024,
+            eval_ensemble_size=1,
+            seed=0,
+            project="p",
+            run_id="r",
+            run_name="r",
+            out_root="o",
+        ),
+    )
+    check(
+        eval_main,
+        eval_args(
+            load_ckpt_path="c",
+            db="d",
+            task="t",
+            pre_dir="p",
+            num_workers=2,
+            splits=["test"],
+            val_items=None,
+            test_items=100,
+            ctx_size_list=[1024],
+            grid=[(1024, 256, False)],
+            val_ensemble_size=1,
+            test_ensemble_size=1,
+            shuffle_seed=0,
+            project="p",
+            run_id="r",
+            run_name="r",
+            out_root="o",
+        ),
+    )

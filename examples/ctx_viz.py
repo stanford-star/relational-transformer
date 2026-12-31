@@ -160,6 +160,7 @@ def _get_or_build_dataset(
         timeout_per_item=3600.0,
         vector_db_path=None,
         db_cutoff=None,
+        max_f2p_nbrs=5,
     )
 
     with _DATASET_CACHE_LOCK:

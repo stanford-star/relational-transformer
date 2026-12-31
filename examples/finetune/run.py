@@ -127,6 +127,7 @@ def train_args(
         "keep_all_ckpts": False,
         "vector_db_path": None,
         "db_cutoff": None,
+        "max_f2p_nbrs": 5,
         "eval_live": False,
         "resume_save_mins": 20.0,
         "eval_splits": eval_splits,
@@ -153,6 +154,7 @@ def train_args(
         "run_name": run_name,
         "wandb_disabled": True,
         "out_root": out_root,
+        "max_seconds": None,
     }
 
 
@@ -200,6 +202,7 @@ def eval_args(
         "context_seed": 0,
         "vector_db_path": None,
         "db_cutoff": None,
+        "max_f2p_nbrs": 5,
         "lcs_bw_pl_grid": grid,
         "val_ensemble_size": val_ensemble_size,
         "test_ensemble_size": test_ensemble_size,

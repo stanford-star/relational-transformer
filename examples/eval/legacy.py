@@ -17,6 +17,7 @@ CONTEXT = {
     "mmap_populate": True,
     "vector_db_path": None,
     "db_cutoff": None,
+    "max_f2p_nbrs": 5,
 }
 
 

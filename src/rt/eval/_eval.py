@@ -86,6 +86,7 @@ def main(
     context_seed: int,
     vector_db_path: str | None,
     db_cutoff: str | int | None,
+    max_f2p_nbrs: int,
     lcs_bw_pl_grid: list[tuple[int, int, bool]],
     val_ensemble_size: int,
     test_ensemble_size: int,
@@ -201,6 +202,7 @@ def main(
         "local_rank": local_rank,
         "world_size": world_size,
         "ddp": ddp,
+        "max_f2p_nbrs": max_f2p_nbrs,
     }
     assert "val" not in splits or val_items_per_task is not None, (
         "no val_items_per_task for the val split"
@@ -309,12 +311,12 @@ def build_evaluator(
     prefetch_factor,
     vector_db_path,
     db_cutoff,
+    max_f2p_nbrs,
     legacy_boolean=False,
     global_rank=0,
     local_rank=0,
     world_size=1,
     ddp=False,
-    db_cutoff_us=None,
 ):
     return Evaluator(
         tasks=tasks,
@@ -338,7 +340,7 @@ def build_evaluator(
         context_seed=context_seed,
         vector_db_path=vector_db_path,
         db_cutoff=db_cutoff,
-        db_cutoff_us=db_cutoff_us,
+        max_f2p_nbrs=max_f2p_nbrs,
         global_rank=global_rank,
         local_rank=local_rank,
         world_size=world_size,
