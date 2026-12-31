@@ -24,8 +24,9 @@ def _resolve_cutoff(db_cutoff, db_name: str, pre_dir: str) -> int | None:
     if isinstance(db_cutoff, str):
         if db_cutoff in ("val", "test"):
             return _split_timestamps(db_name, pre_dir)[db_cutoff] * 1_000_000
+        iso = f"{db_cutoff[:-1]}+00:00" if db_cutoff.endswith(("Z", "z")) else db_cutoff
         try:
-            dt = datetime.fromisoformat(db_cutoff)
+            dt = datetime.fromisoformat(iso)
         except ValueError as e:
             raise ValueError(
                 f"invalid db_cutoff {db_cutoff!r}; expected None, 'val', 'test', "
@@ -137,6 +138,7 @@ class RustlerDataset:
         vector_db_path: str | None,
         db_cutoff: str | int | None,
         max_f2p_nbrs: int,
+        allow_missing_targets: bool,
     ):
         pre_dir = resolve_pre_dir(pre_dir)
         if vector_db_path is not None:
@@ -240,11 +242,13 @@ class RustlerDataset:
             timeout_per_item=timeout_per_item,
             vector_db_path=vector_db_path,
             max_f2p_nbrs=max_f2p_nbrs,
+            allow_missing_targets=allow_missing_targets,
         )
         self.num_items = self.sampler.num_items
 
         self.d_text = d_text
         self.max_f2p_nbrs = max_f2p_nbrs
+        self.allow_missing_targets = allow_missing_targets
 
     def _process_batch(self, tup):
         return process_batch(tup, self.d_text, self.max_f2p_nbrs)
@@ -305,6 +309,7 @@ class TrainDataset(RustlerDataset, IterableDataset):
             vector_db_path=vector_db_path,
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
+            allow_missing_targets=False,
         )
         self.train_ctx_size_list = train_ctx_size_list
         self.seed = random.Random(seed).getrandbits(64)

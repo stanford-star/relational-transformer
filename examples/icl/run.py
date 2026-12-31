@@ -84,6 +84,7 @@ def main(
             vector_db_path=None,
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
+            allow_missing_targets=False,
         )
         ((_t, _ctx, labels, preds_by_prefix, _nl, node_idxs),) = list(
             ev.evaluate_raw([(model, "")], [ctx_size], with_node_idxs=True)

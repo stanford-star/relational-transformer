@@ -37,7 +37,6 @@ from rt.data import (
     resolve_pre_dir,
     resolve_repo,
 )
-from rt.data.datasets import MAX_F2P_NBRS
 
 SEM_TYPE_NAMES = ["number", "text", "datetime"]
 INT_MIN = np.iinfo(np.int32).min  # rustler uses i32::MIN as missing-timestamp sentinel
@@ -161,6 +160,7 @@ def _get_or_build_dataset(
         vector_db_path=None,
         db_cutoff=None,
         max_f2p_nbrs=5,
+        allow_missing_targets=False,
     )
 
     with _DATASET_CACHE_LOCK:
@@ -561,7 +561,7 @@ def _build_context_payload(
         },
         "target_token_idx": primary_target_idx,
         "target_token": primary_target_token,
-        "max_f2p_nbrs": MAX_F2P_NBRS,
+        "max_f2p_nbrs": ds.max_f2p_nbrs,
     }
     return payload
 

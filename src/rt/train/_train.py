@@ -205,6 +205,9 @@ def main(
     assert 0 <= lr_decay_steps <= total_steps, (
         f"lr_decay_steps={lr_decay_steps} must fit inside total_steps={total_steps}"
     )
+    assert max_seconds is None or max_seconds > 0, (
+        f"max_seconds must be positive, got {max_seconds}"
+    )
 
     start_tic = time.time()
 
@@ -563,6 +566,7 @@ def main(
                         vector_db_path=eval_vector_db_path,
                         db_cutoff=db_cutoff,
                         max_f2p_nbrs=max_f2p_nbrs,
+                        allow_missing_targets=False,
                         global_rank=rank,
                         local_rank=local_rank,
                         world_size=world_size,
@@ -814,6 +818,7 @@ def main(
     step_t0 = time.perf_counter()
     last_resume_t = time.perf_counter()
     deadline = None if max_seconds is None else time.perf_counter() + max_seconds
+    time_up = False
     evaled_at = resume_evaled_at if start_step > 0 else None
     is_cuda = device.startswith("cuda")
 
@@ -951,17 +956,6 @@ def main(
             if is_main:
                 log(resume_saved_at_step=step, every_mins=resume_save_mins)
 
-        if deadline is not None:
-            time_up = time.perf_counter() >= deadline
-            if ddp:
-                flag = torch.tensor([1 if (is_main and time_up) else 0], device=device)
-                dist.broadcast(flag, src=0)
-                time_up = bool(flag.item())
-            if time_up:
-                if is_main:
-                    log(time_limit_reached_at_step=step, max_seconds=max_seconds)
-                break
-
         if stop:
             if is_main:
                 log(preempted_at_step=step, action="save_resume_and_exit")
@@ -973,8 +967,23 @@ def main(
                 dist.destroy_process_group()
             return
 
+        if deadline is not None:
+            time_up = time.perf_counter() >= deadline
+            if ddp:
+                flag = torch.tensor([1 if (is_main and time_up) else 0], device=device)
+                dist.broadcast(flag, src=0)
+                time_up = bool(flag.item())
+            if time_up:
+                if is_main:
+                    log(time_limit_reached_at_step=step, max_seconds=max_seconds)
+                break
+
     if step != evaled_at:
-        run_eval(step)
+        has_best = any(
+            b is not None for by_kind in best.values() for b in by_kind.values()
+        )
+        if not (time_up and has_best):
+            run_eval(step)
         evaled_at = step
         checkpoint(step)
         publish_best()

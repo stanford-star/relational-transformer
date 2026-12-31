@@ -29,7 +29,7 @@ def run(
     context_seed: int,
     mmap_populate: bool,
     vector_db_path: str | None,
-    db_cutoff: str | None,
+    db_cutoff: str | int | None,
     max_f2p_nbrs: int,
 ) -> dict:
     """``model_for_task(task) -> nn.Module`` supplies the (possibly per-task)
@@ -68,6 +68,7 @@ def run(
             vector_db_path=vector_db_path,
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
+            allow_missing_targets=False,
             legacy_boolean=True,
         )
         for _task, _ctx, labels, preds_by_prefix, _nl, node_idxs in ev.evaluate_raw(

@@ -203,6 +203,7 @@ def main(
         "world_size": world_size,
         "ddp": ddp,
         "max_f2p_nbrs": max_f2p_nbrs,
+        "allow_missing_targets": False,
     }
     assert "val" not in splits or val_items_per_task is not None, (
         "no val_items_per_task for the val split"
@@ -312,6 +313,7 @@ def build_evaluator(
     vector_db_path,
     db_cutoff,
     max_f2p_nbrs,
+    allow_missing_targets,
     legacy_boolean=False,
     global_rank=0,
     local_rank=0,
@@ -341,6 +343,7 @@ def build_evaluator(
         vector_db_path=vector_db_path,
         db_cutoff=db_cutoff,
         max_f2p_nbrs=max_f2p_nbrs,
+        allow_missing_targets=allow_missing_targets,
         global_rank=global_rank,
         local_rank=local_rank,
         world_size=world_size,
@@ -352,6 +355,10 @@ def build_evaluator(
 def run_and_report(
     model, tasks, pre_dir, *, ctx_size, csv_out_dir, evaluator, embedder
 ):
+    assert not evaluator.allow_missing_targets, (
+        "run_and_report scores predictions against labels and requires "
+        "allow_missing_targets=False"
+    )
     is_main = evaluator.global_rank == 0
     csv_out_dir = None if csv_out_dir is None else Path(csv_out_dir).expanduser()
     by_metric: dict[str, list[float]] = {}
@@ -427,6 +434,10 @@ def run_ensemble(
     **eval_kwargs,
 ):
     embedder = eval_kwargs["embedder"]
+    assert not eval_kwargs["allow_missing_targets"], (
+        "run_ensemble scores predictions against labels and requires "
+        "allow_missing_targets=False"
+    )
     ddp = eval_kwargs.get("ddp", False)
     is_main = eval_kwargs.get("global_rank", 0) == 0
 

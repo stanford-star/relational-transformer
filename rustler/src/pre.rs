@@ -8,7 +8,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rkyv::rancor::Error;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::io::BufWriter;
@@ -183,6 +183,9 @@ fn anyvalue_to_u64(v: &AnyValue) -> Option<u64> {
 }
 
 fn parse_stats_cutoff(s: &str) -> i64 {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp_nanos_opt().unwrap();
+    }
     let dt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
         .or_else(|_| {
@@ -192,17 +195,13 @@ fn parse_stats_cutoff(s: &str) -> i64 {
     dt.and_utc().timestamp_nanos_opt().unwrap()
 }
 
-fn read_timestamp(df: &DataFrame, tcol_name: &str, r: usize) -> Option<i32> {
-    let col = df.column(tcol_name).ok()?;
-    let dt = col.datetime().ok()?;
-    dt.get(r)
-        .map(|v| v.div_euclid(1_000_000_000).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
-}
-
-fn read_timestamp_us(df: &DataFrame, tcol_name: &str, r: usize) -> Option<i64> {
-    let col = df.column(tcol_name).ok()?;
-    let dt = col.datetime().ok()?;
-    dt.get(r).map(|v| v.div_euclid(1_000))
+fn is_anyvalue_missing(val: Option<AnyValue<'_>>) -> bool {
+    match val {
+        None | Some(AnyValue::Null) => true,
+        Some(AnyValue::Float32(v)) => v.is_nan(),
+        Some(AnyValue::Float64(v)) => v.is_nan(),
+        _ => false,
+    }
 }
 
 fn fk_parent_idxs(v: &AnyValue) -> Vec<i64> {
@@ -419,21 +418,6 @@ struct ReadSpec {
     skip_cols: HashSet<String>,
 }
 
-fn is_cell_missing(df: &DataFrame, col_name: &str, r: usize) -> bool {
-    let Ok(col) = df.column(col_name) else {
-        return true;
-    };
-    let Ok(val) = col.get(r) else {
-        return true;
-    };
-    match val {
-        AnyValue::Null => true,
-        AnyValue::Float32(v) => v.is_nan(),
-        AnyValue::Float64(v) => v.is_nan(),
-        _ => false,
-    }
-}
-
 fn split_rank(t: &TableType) -> u8 {
     match t {
         TableType::Db => 0,
@@ -451,7 +435,7 @@ pub fn main(cli: Cli) {
     println!("preprocessing dataset {:?} from {:?}", name, dataset_dir);
 
     let mut specs: Vec<ReadSpec> = Vec::new();
-    let mut has_explicit_label_times = false;
+    let mut label_time_tables: BTreeSet<String> = BTreeSet::new();
     let mut has_node_seeds = false;
 
     let mut db_specs: Vec<ReadSpec> = Vec::new();
@@ -498,13 +482,13 @@ pub fn main(cli: Cli) {
             if tm.task_type.as_deref() == Some("recommendation") {
                 continue;
             }
+            let task_name = task_dir.file_name().unwrap().to_str().unwrap().to_string();
             if tm.label_time_col.is_some() {
-                has_explicit_label_times = true;
+                label_time_tables.insert(task_name.clone());
             }
             if tm.seed_col.is_some() {
                 has_node_seeds = true;
             }
-            let task_name = task_dir.file_name().unwrap().to_str().unwrap().to_string();
             let fkeys = tm.fkeys();
             let skip_cols: HashSet<String> = tm
                 .remove_columns
@@ -827,6 +811,7 @@ pub fn main(cli: Cli) {
     };
     let mut timestamps_us = vec![i64::MIN; num_rows_sum as usize];
     let mut label_times_us = vec![i64::MIN; num_rows_sum as usize];
+    let mut node_is_same_horizon = vec![false; num_rows_sum as usize];
     let mut node_seeds = vec![0u64; num_rows_sum as usize];
 
     for key in &ordered_keys {
@@ -845,40 +830,65 @@ pub fn main(cli: Cli) {
             .entry(table.table_name.clone())
             .or_insert_with(|| l);
 
+        let is_db = table_type == &TableType::Db;
+        let has_lt = table.label_time_col.is_some();
+        let tcol_rechunked = table
+            .tcol_name
+            .as_deref()
+            .and_then(|c| table.df.column(c).ok())
+            .map(|c| c.rechunk());
+        let tcol_dt = tcol_rechunked.as_ref().and_then(|c| c.datetime().ok());
+        let ltcol_rechunked = table
+            .label_time_col
+            .as_deref()
+            .and_then(|c| table.df.column(c).ok())
+            .map(|c| c.rechunk());
+        let ltcol_dt = ltcol_rechunked.as_ref().and_then(|c| c.datetime().ok());
+        let target_rechunked = table
+            .target_col
+            .as_deref()
+            .and_then(|c| table.df.column(c).ok())
+            .map(|c| c.rechunk());
+        let seed_rechunked = table
+            .seed_col
+            .as_deref()
+            .and_then(|c| table.df.column(c).ok())
+            .map(|c| c.rechunk());
+
         for r in 0..table.df.height() {
             let node_idx =
                 i32::try_from(table.node_idx_offset + r as i64).expect("node index overflow");
             let idx = node_idx as usize;
             let node = &mut node_vec[idx];
-            node.is_task_node = table_type != &TableType::Db;
+            node.is_task_node = !is_db;
             node.node_idx = node_idx;
             node.table_name_idx = table_name_idx;
-            node.timestamp = table
-                .tcol_name
-                .as_deref()
-                .and_then(|c| read_timestamp(&table.df, c, r));
-            let ts_us = table
-                .tcol_name
-                .as_deref()
-                .and_then(|c| read_timestamp_us(&table.df, c, r))
-                .unwrap_or(i64::MIN);
+            let ts_ns = tcol_dt.and_then(|dt| dt.get(r));
+            node.timestamp = ts_ns.map(|v| {
+                v.div_euclid(1_000_000_000)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            });
+            let ts_us = ts_ns.map(|v| v.div_euclid(1_000)).unwrap_or(i64::MIN);
             timestamps_us[idx] = ts_us;
-            label_times_us[idx] = if table_type == &TableType::Db {
+            let target_missing = !is_db
+                && target_rechunked
+                    .as_ref()
+                    .is_some_and(|c| is_anyvalue_missing(c.get(r).ok()));
+            label_times_us[idx] = if is_db {
                 ts_us
-            } else if table
-                .target_col
-                .as_deref()
-                .is_some_and(|tc| is_cell_missing(&table.df, tc, r))
-            {
+            } else if target_missing {
                 i64::MAX
-            } else if let Some(ltcol) = table.label_time_col.as_deref() {
-                read_timestamp_us(&table.df, ltcol, r).unwrap_or(i64::MAX)
+            } else if has_lt {
+                ltcol_dt
+                    .and_then(|dt| dt.get(r))
+                    .map(|v| v.div_euclid(1_000))
+                    .unwrap_or(i64::MAX)
             } else {
                 ts_us
             };
-            if let Some(scol) = table.seed_col.as_deref()
-                && let Ok(col) = table.df.column(scol)
-                && let Ok(val) = col.get(r)
+            node_is_same_horizon[idx] = !is_db && !has_lt;
+            if let Some(scol) = seed_rechunked.as_ref()
+                && let Ok(val) = scol.get(r)
                 && let Some(seed) = anyvalue_to_u64(&val)
             {
                 node_seeds[idx] = seed;
@@ -938,14 +948,24 @@ pub fn main(cli: Cli) {
                     .fcol_name_to_ptable_name
                     .get(&col.name().to_string())
                     .unwrap();
-                let ptable_offset = table_map
+                let ptable = table_map
                     .get(&(ptable_name.to_string(), TableType::Db))
                     .unwrap_or_else(|| {
                         dbg!(ptable_name.to_string());
                         dbg!(table_map.keys());
                         panic!()
-                    })
-                    .node_idx_offset;
+                    });
+                let ptable_offset = ptable.node_idx_offset;
+                let l = text_to_idx.len() as i32;
+                let ptable_name_idx = *text_to_idx
+                    .entry(ptable_name.to_string())
+                    .or_insert_with(|| l);
+                let ptcol_rechunked = ptable
+                    .tcol_name
+                    .as_deref()
+                    .and_then(|c| ptable.df.column(c).ok())
+                    .map(|c| c.rechunk());
+                let ptcol_dt = ptcol_rechunked.as_ref().and_then(|c| c.datetime().ok());
                 for (r, val) in col.iter().enumerate() {
                     pbar.inc(1);
                     let parent_idxs = fk_parent_idxs(&val);
@@ -956,29 +976,17 @@ pub fn main(cli: Cli) {
                     let node_idx = i32::try_from(table.node_idx_offset + r as i64)
                         .expect("node index overflow");
                     let node = node_vec.get_mut(node_idx as usize).unwrap();
-                    node.is_task_node = table_type != &TableType::Db;
-                    node.node_idx = node_idx;
-                    node.table_name_idx = table_name_idx;
-
-                    let timestamp = table
-                        .tcol_name
-                        .as_ref()
-                        .and_then(|c| read_timestamp(&table.df, c, r));
-                    node.timestamp = timestamp;
-
-                    let l = text_to_idx.len() as i32;
-                    let ptable_name_idx = *text_to_idx
-                        .entry(ptable_name.to_string())
-                        .or_insert_with(|| l);
-                    let ptable = &table_map[&(ptable_name.to_string(), TableType::Db)];
+                    let timestamp = node.timestamp;
 
                     for pval in parent_idxs {
                         let pnode_idx = i32::try_from(ptable_offset + pval)
                             .expect("parent node index overflow");
                         node.f2p_nbr_idxs.push(pnode_idx);
 
-                        let ptimestamp = ptable.tcol_name.as_ref().and_then(|tcol_name| {
-                            read_timestamp(&ptable.df, tcol_name, pval as usize)
+                        let ptimestamp = ptcol_dt.and_then(|dt| dt.get(pval as usize)).map(|v| {
+                            v.div_euclid(1_000_000_000)
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32
                         });
 
                         let f2p_edge = Edge {
@@ -1034,18 +1042,15 @@ pub fn main(cli: Cli) {
                 match val {
                     AnyValue::Null => {}
                     AnyValue::Float64(val) => {
-                        if val.is_nan() {
+                        if !val.is_finite() {
                             continue;
                         }
-                        let val = (val - col_stat.mean) / col_stat.std;
-                        if val.is_infinite() {
-                            dbg!(&table.table_name);
-                            dbg!(col.name());
-                            dbg!(col_stat);
-                            panic!();
+                        let val_f32 = ((val - col_stat.mean) / col_stat.std) as f32;
+                        if !val_f32.is_finite() {
+                            continue;
                         }
                         node.boolean_values.push(0.0);
-                        node.number_values.push(val as f32);
+                        node.number_values.push(val_f32);
                         node.text_values.push(0);
                         node.datetime_values.push(0.0);
                         node.sem_types.push(SemType::Number);
@@ -1054,11 +1059,14 @@ pub fn main(cli: Cli) {
                     }
                     AnyValue::Datetime(val, unit, _) => {
                         assert!(unit == TimeUnit::Nanoseconds);
-                        let val = (val as f64 - dt_mean) / dt_std;
+                        let val_f32 = ((val as f64 - dt_mean) / dt_std) as f32;
+                        if !val_f32.is_finite() {
+                            continue;
+                        }
                         node.boolean_values.push(0.0);
                         node.number_values.push(0.0);
                         node.text_values.push(0);
-                        node.datetime_values.push(val as f32);
+                        node.datetime_values.push(val_f32);
                         node.sem_types.push(SemType::DateTime);
                         node.col_name_idxs.push(col_name_idx);
                         node.class_value_idx.push(-1);
@@ -1167,13 +1175,20 @@ pub fn main(cli: Cli) {
     let bytes = rkyv::to_bytes::<Error>(&Offsets { offsets }).unwrap();
     writer.write_all(&bytes).unwrap();
 
+    let has_explicit_label_times = !label_time_tables.is_empty();
     println!("sorting p2f edges by timestamp...");
     let tic_sort = Instant::now();
     for edges in &mut p2f_adj.adj {
         if has_explicit_label_times {
-            edges.sort_by_key(|edge| label_times_us[edge.node_idx as usize]);
+            edges.sort_by_key(|edge| {
+                let i = edge.node_idx as usize;
+                (label_times_us[i], node_is_same_horizon[i])
+            });
         } else {
-            edges.sort_by_key(|edge| timestamps_us[edge.node_idx as usize]);
+            edges.sort_by_key(|edge| {
+                let i = edge.node_idx as usize;
+                (timestamps_us[i], node_is_same_horizon[i])
+            });
         }
     }
     println!("sorted p2f edges in {:?}", tic_sort.elapsed());
@@ -1219,6 +1234,7 @@ pub fn main(cli: Cli) {
         "num_nodes": num_rows_sum,
         "num_text_strings": num_text_strings,
         "max_f2p_nbrs": max_f2p_nbrs,
+        "label_time_tables": label_time_tables,
         "tasks": tasks_meta,
         "files": {
             "nodes": "nodes.rkyv",

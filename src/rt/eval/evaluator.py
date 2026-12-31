@@ -34,6 +34,7 @@ class Evaluator:
         vector_db_path,
         db_cutoff,
         max_f2p_nbrs,
+        allow_missing_targets,
         global_rank,
         local_rank,
         world_size,
@@ -50,6 +51,7 @@ class Evaluator:
         self.world_size = world_size
         self.ddp = ddp
         self.device = device
+        self.allow_missing_targets = allow_missing_targets
 
         max_eval_ctx_size = max(ctx_size_list)
 
@@ -86,6 +88,7 @@ class Evaluator:
                 vector_db_path=vector_db_path,
                 db_cutoff=db_cutoff,
                 max_f2p_nbrs=max_f2p_nbrs,
+                allow_missing_targets=allow_missing_targets,
             )
             total_items += rustler_dataset.num_items
             eval_dataset = EvalDataset(

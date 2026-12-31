@@ -11,9 +11,11 @@ import torch
 import yaml
 from rt.rustler import preprocess
 
-from rt.data import RustlerDataset, get_tasks
+from rt.data import EvalDataset, RustlerDataset, get_tasks
 from rt.data.datasets import _resolve_cutoff, process_batch
+from rt.eval import build_evaluator, run_and_report, run_ensemble
 from rt.model import RelationalTransformer
+from rt.train import main as train_main
 
 
 def _write_fake_embeddings(
@@ -39,15 +41,21 @@ def _sample_one(
     split: str,
     row: int,
     *,
+    task_name: str = "task",
     ctx_size: int = 256,
     local_ctx_size: int = 128,
     bfs_width: int = 64,
+    num_walks: int = 200,
     prefer_latest: bool = False,
     context_seed: int = 0,
     db_cutoff: str | int | None = None,
     max_f2p_nbrs: int = 5,
+    allow_missing_targets: bool | None = None,
 ) -> dict[str, np.ndarray]:
-    tasks = get_tasks(str(pre_dir), [(db_name, "task")], (split,))
+    tasks = get_tasks(str(pre_dir), [(db_name, task_name)], (split,))
+    allow_missing = (
+        (split == "test") if allow_missing_targets is None else allow_missing_targets
+    )
     ds = RustlerDataset(
         tasks=tasks,
         pre_dir=str(pre_dir),
@@ -56,7 +64,7 @@ def _sample_one(
         world_size=1,
         local_ctx_size_list=[min(local_ctx_size, ctx_size)],
         bfs_width_list=[bfs_width],
-        num_walks=200,
+        num_walks=num_walks,
         walk_length=10,
         prefer_latest_list=[prefer_latest],
         mask_prob_max=0.0,
@@ -73,10 +81,11 @@ def _sample_one(
         vector_db_path=None,
         db_cutoff=db_cutoff,
         max_f2p_nbrs=max_f2p_nbrs,
+        allow_missing_targets=allow_missing,
     )
     info = json.loads((pre_dir / db_name / "table_info.json").read_text())
     cap = {"train": "Train", "val": "Val", "test": "Test"}[split]
-    node_idx = info[f"task:{cap}"]["node_idx_offset"] + row
+    node_idx = info[f"{task_name}:{cap}"]["node_idx_offset"] + row
     batch = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, ctx_size))
     return {
         k: (v[0].float().numpy() if v.dtype == torch.bfloat16 else v[0].numpy())
@@ -587,6 +596,7 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
             vector_db_path=None,
             db_cutoff=None,
             max_f2p_nbrs=width,
+            allow_missing_targets=False,
         )
         batch = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, 32))
         assert batch["f2p_nbr_idxs"].shape == (1, 32, width)
@@ -617,6 +627,7 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
                 vector_db_path=None,
                 db_cutoff=None,
                 max_f2p_nbrs=5,
+                allow_missing_targets=True,
             )
             test_batch_5 = ds_test._process_batch(
                 ds_test.sampler.batch_for_nodes_py([test_node_idx], 0, 32)
@@ -835,6 +846,7 @@ def test_fail_loud_invariants(tmp_path: Path) -> None:
         vector_db_path=None,
         db_cutoff=None,
         max_f2p_nbrs=5,
+        allow_missing_targets=False,
     )
     info = json.loads((pre_dir / "inv" / "table_info.json").read_text())
     node_idx = info["task:Train"]["node_idx_offset"]
@@ -853,3 +865,593 @@ def test_fail_loud_invariants(tmp_path: Path) -> None:
                 _sample_one(pre_dir, "inv", "train", 0, ctx_size=32, max_f2p_nbrs=5)
         finally:
             p.write_bytes(orig)
+
+
+def test_allow_missing_targets_guard_and_eval_scoring_rejection(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame({"pk": [0, 1], "x": [1.0, 2.0], "ts": [t0, t0]}).write_parquet(
+        ds_dir / "db" / "items.parquet"
+    )
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "miss", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+    pl.DataFrame(
+        {
+            "iid": [0, 1],
+            "ts": [t0 + timedelta(days=1), t0 + timedelta(days=2)],
+            "y": [0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "iid": [0, 1],
+            "ts": [t0 + timedelta(days=3), t0 + timedelta(days=4)],
+            "y": pl.Series([1.0, None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "miss")
+
+    tasks = get_tasks(str(pre_dir), [("miss", "task")], ("val",))
+    ds_strict = RustlerDataset(
+        tasks=tasks,
+        pre_dir=str(pre_dir),
+        global_rank=0,
+        local_rank=0,
+        world_size=1,
+        local_ctx_size_list=[32],
+        bfs_width_list=[64],
+        num_walks=50,
+        walk_length=5,
+        prefer_latest_list=[False],
+        mask_prob_max=0.0,
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        shuffle_seed=0,
+        context_seed=0,
+        items_per_task=-1,
+        quiet=True,
+        ignore_data_errors=False,
+        mmap_populate=False,
+        legacy_boolean=False,
+        timeout_per_item=30.0,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=5,
+        allow_missing_targets=False,
+    )
+    batch_strict = EvalDataset(ds_strict, eval_bs=2, eval_ctx_size=32)[0]
+    assert int(batch_strict["batch_mask"].sum()) == 1
+    with pytest.raises(BaseException, match="MissingTargetCol"):
+        _sample_one(pre_dir, "miss", "val", 1, ctx_size=32, allow_missing_targets=False)
+
+    ds_allow = RustlerDataset(
+        tasks=tasks,
+        pre_dir=str(pre_dir),
+        global_rank=0,
+        local_rank=0,
+        world_size=1,
+        local_ctx_size_list=[32],
+        bfs_width_list=[64],
+        num_walks=50,
+        walk_length=5,
+        prefer_latest_list=[False],
+        mask_prob_max=0.0,
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        shuffle_seed=0,
+        context_seed=0,
+        items_per_task=-1,
+        quiet=True,
+        ignore_data_errors=False,
+        mmap_populate=False,
+        legacy_boolean=False,
+        timeout_per_item=30.0,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=5,
+        allow_missing_targets=True,
+    )
+    batch_allow = EvalDataset(ds_allow, eval_bs=2, eval_ctx_size=32)[0]
+    assert int(batch_allow["batch_mask"].sum()) == 2
+
+    ev_allow = build_evaluator(
+        tasks,
+        str(pre_dir),
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        device="cpu",
+        ctx_size_list=[32],
+        local_ctx_size=32,
+        bfs_width=64,
+        num_walks=50,
+        walk_length=5,
+        tokens_per_gpu=64,
+        items_per_task=2,
+        num_workers=0,
+        context_seed=0,
+        prefer_latest=False,
+        shuffle_seed=0,
+        mmap_populate=False,
+        prefetch_factor=2,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=5,
+        allow_missing_targets=True,
+    )
+    with pytest.raises(AssertionError, match="allow_missing_targets=False"):
+        run_and_report(
+            None,
+            tasks,
+            str(pre_dir),
+            ctx_size=32,
+            csv_out_dir=None,
+            evaluator=ev_allow,
+            embedder="all-MiniLM-L12-v2",
+        )
+    with pytest.raises(AssertionError, match="allow_missing_targets=False"):
+        run_ensemble(
+            None,
+            str(pre_dir),
+            None,
+            tasks,
+            grid=[(32, 64, False)],
+            ctx_sizes=[32],
+            val_items=None,
+            test_items=2,
+            context_seed=0,
+            val_ensemble_size=1,
+            test_ensemble_size=1,
+            tune_only=False,
+            tuning_out_path=tmp_path / "t.json",
+            resume_path=tmp_path / "r.pt",
+            csv_out_dir=None,
+            targets={},
+            use_wandb=False,
+            embedder="all-MiniLM-L12-v2",
+            allow_missing_targets=True,
+        )
+
+
+def test_per_table_label_time_isolation_and_labeled_val_fallback(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task_lt").mkdir(parents=True)
+    (ds_dir / "tasks" / "task_legacy").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    t_same = t0 + timedelta(days=5)
+
+    pl.DataFrame({"pk": [0, 1], "feat": [1.0, 2.0], "ts": [t0, t0]}).write_parquet(
+        ds_dir / "db" / "items.parquet"
+    )
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "mixed", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+
+    pl.DataFrame(
+        {
+            "iid": [0],
+            "vis": [t0 + timedelta(days=1)],
+            "lt": [t0 + timedelta(days=2)],
+            "y": [0.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task_lt" / "train.parquet")
+    pl.DataFrame(
+        {
+            "iid": [1],
+            "vis": [t0 + timedelta(days=3)],
+            "lt": [t0 + timedelta(days=4)],
+            "y": [1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task_lt" / "val.parquet")
+    pl.DataFrame(
+        {
+            "iid": [0],
+            "vis": [t0 + timedelta(days=10)],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "y": pl.Series([None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task_lt" / "test.parquet")
+    (ds_dir / "tasks" / "task_lt" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task_lt",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+            }
+        )
+    )
+
+    pl.DataFrame(
+        {
+            "iid": [0, 0],
+            "ts": [t_same, t_same],
+            "y": [0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task_legacy" / "train.parquet")
+    (ds_dir / "tasks" / "task_legacy" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task_legacy",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "mixed")
+
+    meta = json.loads((pre_dir / "mixed" / "meta.json").read_text())
+    assert meta["label_time_tables"] == ["task_lt"]
+
+    info = json.loads((pre_dir / "mixed" / "table_info.json").read_text())
+    leg_off = info["task_legacy:Train"]["node_idx_offset"]
+    s_leg = _sample_one(
+        pre_dir,
+        "mixed",
+        "train",
+        0,
+        task_name="task_legacy",
+        ctx_size=128,
+        allow_missing_targets=False,
+    )
+    seen_leg = set(s_leg["node_idxs"][~s_leg["is_padding"]].tolist())
+    assert leg_off + 1 not in seen_leg
+
+    lt_val_node = info["task_lt:Val"]["node_idx_offset"]
+    s_lt = _sample_one(
+        pre_dir,
+        "mixed",
+        "test",
+        0,
+        task_name="task_lt",
+        ctx_size=256,
+        num_walks=0,
+        allow_missing_targets=True,
+    )
+    seen_lt = set(s_lt["node_idxs"][~s_lt["is_padding"]].tolist())
+    assert lt_val_node in seen_lt
+
+
+def test_seed_bfs_clamped_by_target_timestamp(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    t_target = t0 + timedelta(days=2)
+    t_future = t0 + timedelta(days=20)
+
+    pl.DataFrame({"pk": [0], "name": ["e0"], "ts": [t0]}).write_parquet(
+        ds_dir / "db" / "entities.parquet"
+    )
+    pl.DataFrame(
+        {
+            "pk": [0, 1],
+            "eid": [0, 0],
+            "val": [1.0, 999.0],
+            "ts": [t0, t_future],
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "clamp",
+                "tables": {
+                    "entities": {"pkey": "pk", "time_col": "ts"},
+                    "events": {
+                        "pkey": "pk",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                },
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "eid": [0],
+            "vis": pl.Series([None], dtype=pl.Datetime("us")),
+            "lt": [t0],
+            "y": [1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "eid": [0],
+            "vis": [t_target],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "y": pl.Series([None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "entities",
+                "entity_col": "eid",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "clamp")
+
+    info = json.loads((pre_dir / "clamp" / "table_info.json").read_text())
+    ev_off = info["events:Db"]["node_idx_offset"]
+    tr_node = info["task:Train"]["node_idx_offset"]
+
+    s = _sample_one(
+        pre_dir,
+        "clamp",
+        "test",
+        0,
+        ctx_size=256,
+        num_walks=0,
+        allow_missing_targets=True,
+    )
+    seen = set(s["node_idxs"][~s["is_padding"]].tolist())
+    assert tr_node in seen
+    assert ev_off + 0 in seen
+    assert ev_off + 1 not in seen
+
+
+def test_rfc3339_timestamps_and_float_f32_overflow(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1, 0, 0, 0)
+    t_freeze = datetime(2022, 1, 2, 12, 0, 0, 500_000)
+    us = timedelta(microseconds=1)
+
+    pl.DataFrame(
+        {
+            "pk": [0, 1, 2],
+            "x": [1.0, 3.0, 1e300],
+            "ts": [t0, t_freeze, t_freeze + us],
+        }
+    ).write_parquet(ds_dir / "db" / "items.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "rfc",
+                "val_timestamp": "2022-01-02T14:00:00.500000+02:00",
+                "tables": {"items": {"pkey": "pk", "time_col": "ts"}},
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "iid": [0, 1, 2],
+            "ts": [t0, t_freeze, t_freeze + timedelta(days=1)],
+            "y": [0.0, 1.0, 0.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "rfc")
+
+    c_z = _resolve_cutoff("2022-01-02T12:00:00.500000Z", "rfc", str(pre_dir))
+    c_off = _resolve_cutoff("2022-01-02T14:00:00.500000+02:00", "rfc", str(pre_dir))
+    assert c_z == c_off
+
+    s = _sample_one(
+        pre_dir, "rfc", "train", 2, ctx_size=64, allow_missing_targets=False
+    )
+    assert np.isfinite(s["number_values"][~s["is_padding"]]).all()
+
+
+def test_train_max_seconds_validation_and_early_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame({"pk": [0, 1], "x": [1.0, 2.0], "ts": [t0, t0]}).write_parquet(
+        ds_dir / "db" / "items.parquet"
+    )
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "tm", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+    pl.DataFrame(
+        {
+            "iid": [0, 1, 0, 1],
+            "ts": [t0 + timedelta(days=i + 1) for i in range(4)],
+            "y": [0.0, 1.0, 0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "iid": [0, 1],
+            "ts": [t0 + timedelta(days=5), t0 + timedelta(days=6)],
+            "y": [0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "tm")
+
+    import rt.train._train as train_mod
+
+    eval_predict_calls = {"count": 0}
+
+    class TinyNet(torch.nn.Module):
+        def __init__(self, **_kwargs) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, batch, return_embeddings=False):
+            del return_embeddings
+            bs = batch["node_idxs"].shape[0]
+            loss = (self.w - 1.0).pow(2).mean()
+            return loss, {"number": torch.zeros(bs)}, None, None
+
+        def predict(self, batch, ctx_size_list, device, eval_task):
+            del eval_task
+            eval_predict_calls["count"] += 1
+            bs = batch["node_idxs"].shape[0]
+            return {
+                c: torch.arange(bs, dtype=torch.float32, device=device)
+                for c in ctx_size_list
+            }
+
+    monkeypatch.setattr(train_mod, "RelationalTransformer", TinyNet)
+
+    base_args = {
+        "embedder": "all-MiniLM-L12-v2",
+        "d_text": 384,
+        "num_blocks": 1,
+        "d_model": 64,
+        "num_heads": 2,
+        "d_ff": 128,
+        "compile": False,
+        "materialize_attn_masks": True,
+        "loss_fn": "bce",
+        "load_ckpt_path": None,
+        "db_task_list": [("tm", "task")],
+        "train_splits": ["train"],
+        "pre_dir": str(pre_dir),
+        "stage_dir": None,
+        "tokens_per_gpu": 64,
+        "num_workers": 0,
+        "prefetch_factor": 2,
+        "ctx_size_list": [32],
+        "local_ctx_size_list": [32],
+        "bfs_width_list": [16],
+        "prefer_latest_list": [False],
+        "num_walks": 10,
+        "walk_length": 3,
+        "mask_prob_max": 0.0,
+        "items_per_task": 100,
+        "delta_finetune": False,
+        "optimizer": "adamw",
+        "lr": 1e-3,
+        "wd": 0.0,
+        "lr_warmup_steps": 0,
+        "lr_decay_steps": 0,
+        "grad_norm_max": 1.0,
+        "total_bs": 2,
+        "total_steps": 500,
+        "early_stop_after_steps": None,
+        "can_select_init_model": True,
+        "swa_momentum": None,
+        "seed": 0,
+        "mmap_populate": False,
+        "timeout_per_item": 30.0,
+        "eval_freq": 500,
+        "keep_all_ckpts": False,
+        "vector_db_path": None,
+        "db_cutoff": None,
+        "resume_save_mins": 60.0,
+        "eval_splits": ["val"],
+        "eval_db_task_list": [("tm", "task")],
+        "eval_pre_dir": str(pre_dir),
+        "eval_tokens_per_gpu": 64,
+        "eval_num_workers": 0,
+        "eval_prefetch_factor": 2,
+        "eval_num_walks": 10,
+        "eval_walk_length": 3,
+        "eval_items_per_task": 2,
+        "eval_ctx_size_list": [32],
+        "eval_ctx_lcs_bw_pl_grid": None,
+        "eval_mmap_populate": False,
+        "eval_shuffle_seed": 0,
+        "eval_context_seed": 0,
+        "eval_ensemble_size": 1,
+        "eval_live": True,
+        "eval_vector_db_path": None,
+        "eval_lcs_bw_pl_grid": [(32, 16, False)],
+        "run_id": "r1",
+        "targets": {},
+        "project": "p",
+        "wandb_entity": None,
+        "run_name": "r1",
+        "wandb_disabled": True,
+        "out_root": str(tmp_path / "out"),
+        "max_seconds": 0.0,
+        "max_f2p_nbrs": 5,
+    }
+    with pytest.raises(AssertionError, match="max_seconds must be positive"):
+        train_main(**base_args)
+
+    train_main(**{**base_args, "max_seconds": 0.0001})
+    run_dir = tmp_path / "out" / "no-wandb-entity" / "p" / "r1"
+    assert (run_dir / "latest.safetensors").exists()
+    assert (run_dir / "best_clf.safetensors").exists()
+    assert eval_predict_calls["count"] == 2
+    from safetensors import safe_open
+
+    with safe_open(run_dir / "latest.safetensors", framework="pt") as h:
+        step = int((h.metadata() or {})["step"])
+    assert 1 <= step < 500
