@@ -1,5 +1,5 @@
 use crate::common::{Adj, Edge, Node, Offsets, SemType, TableInfo, TableType};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use clap::Parser;
 use glob::glob;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -26,7 +26,7 @@ struct ColStat {
     std: f64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default, Clone)]
 struct Table {
     table_name: String,
     df: DataFrame,
@@ -34,6 +34,11 @@ struct Table {
     pcol_name: Option<String>,
     fcol_name_to_ptable_name: HashMap<String, String>,
     tcol_name: Option<String>,
+    hide_time_col: bool,
+    label_time_col: Option<String>,
+    seed_col: Option<String>,
+    unquotable: bool,
+    always_quotable: bool,
     node_idx_offset: i64,
 }
 
@@ -91,6 +96,18 @@ struct TaskManifest {
     dst_entity_table: Option<String>,
     #[serde(default)]
     dst_entity_col: Option<String>,
+    #[serde(default)]
+    fkeys: HashMap<String, String>,
+    #[serde(default)]
+    label_time_col: Option<String>,
+    #[serde(default)]
+    seed_col: Option<String>,
+    #[serde(default)]
+    hide_time_col: bool,
+    #[serde(default)]
+    unquotable_splits: Vec<String>,
+    #[serde(default)]
+    always_quotable_splits: Vec<String>,
 
     #[serde(default)]
     remove_columns: Vec<(String, String)>,
@@ -120,7 +137,7 @@ struct TaskManifest {
 
 impl TaskManifest {
     fn fkeys(&self) -> HashMap<String, String> {
-        let mut m = HashMap::new();
+        let mut m = self.fkeys.clone();
         for (col, table) in [
             (&self.entity_col, &self.entity_table),
             (&self.src_entity_col, &self.src_entity_table),
@@ -158,11 +175,41 @@ fn anyvalue_to_i64(v: &AnyValue) -> Option<i64> {
     }
 }
 
+fn anyvalue_to_u64(v: &AnyValue) -> Option<u64> {
+    match v {
+        AnyValue::UInt8(x) => Some(*x as u64),
+        AnyValue::UInt16(x) => Some(*x as u64),
+        AnyValue::UInt32(x) => Some(*x as u64),
+        AnyValue::UInt64(x) => Some(*x),
+        AnyValue::Int8(x) => Some(*x as u64),
+        AnyValue::Int16(x) => Some(*x as u64),
+        AnyValue::Int32(x) => Some(*x as u64),
+        AnyValue::Int64(x) => Some(*x as u64),
+        _ => None,
+    }
+}
+
+fn parse_stats_cutoff(s: &str) -> i64 {
+    let dt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+        .or_else(|_| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+        })
+        .unwrap_or_else(|e| panic!("failed to parse val_timestamp {:?}: {}", s, e));
+    dt.and_utc().timestamp_nanos_opt().unwrap()
+}
+
 fn read_timestamp(df: &DataFrame, tcol_name: &str, r: usize) -> Option<i32> {
     let col = df.column(tcol_name).ok()?;
     let dt = col.datetime().ok()?;
     dt.get(r)
-        .map(|v| (v / 1_000_000_000).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+        .map(|v| v.div_euclid(1_000_000_000).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+fn read_timestamp_us(df: &DataFrame, tcol_name: &str, r: usize) -> Option<i64> {
+    let col = df.column(tcol_name).ok()?;
+    let dt = col.datetime().ok()?;
+    dt.get(r).map(|v| v.div_euclid(1_000))
 }
 
 fn fk_parent_idxs(v: &AnyValue) -> Vec<i64> {
@@ -241,8 +288,25 @@ fn ensure_emittable(
     pcol_name: &Option<String>,
     fcol_name_to_ptable_name: &HashMap<String, String>,
     tcol_name: &Option<String>,
+    stats_cutoff: Option<i64>,
 ) -> DataFrame {
     if !matches!(table_type, TableType::Db) {
+        return df;
+    }
+    let check_df = match (stats_cutoff, tcol_name) {
+        (Some(cutoff), Some(tcol)) => {
+            if let Ok(col) = df.column(tcol)
+                && let Ok(dt) = col.datetime()
+            {
+                let mask = dt.physical().lt_eq(cutoff);
+                df.filter(&mask).unwrap()
+            } else {
+                df.clone()
+            }
+        }
+        _ => df.clone(),
+    };
+    if check_df.height() == 0 {
         return df;
     }
     let is_structural = |name: &str| -> bool {
@@ -251,7 +315,7 @@ fn ensure_emittable(
             || tcol_name.as_deref() == Some(name)
     };
 
-    let constant: Vec<String> = df
+    let constant: Vec<String> = check_df
         .iter()
         .filter(|s| !is_structural(s.name().as_str()))
         .filter(|s| s.n_unique().map(|n| n <= 1).unwrap_or(false))
@@ -281,11 +345,11 @@ fn ensure_emittable(
     let identifiability = if emitted.is_empty() {
         0.0
     } else {
-        let n_sample = df.height().min(IDENTIFIABILITY_SAMPLE);
+        let n_sample = check_df.height().min(IDENTIFIABILITY_SAMPLE);
         if n_sample == 0 {
             1.0
         } else {
-            let sample = df
+            let sample = check_df
                 .select(emitted.iter().map(|s| s.as_str()))
                 .expect("failed to select emitted columns")
                 .head(Some(n_sample));
@@ -356,15 +420,32 @@ struct ReadSpec {
     pcol_name: Option<String>,
     fcol_name_to_ptable_name: HashMap<String, String>,
     tcol_name: Option<String>,
+    hide_time_col: bool,
+    label_time_col: Option<String>,
+    seed_col: Option<String>,
+    unquotable: bool,
+    always_quotable: bool,
+}
+
+fn split_rank(t: &TableType) -> u8 {
+    match t {
+        TableType::Db => 0,
+        TableType::Train => 1,
+        TableType::Val => 2,
+        TableType::Test => 3,
+    }
 }
 
 pub fn main(cli: Cli) {
     let dataset_dir = Path::new(&cli.dataset_dir);
     let manifest: DatasetManifest = load_yaml(&dataset_dir.join("manifest.yaml"));
     let name = manifest.name.clone();
+    let stats_cutoff: Option<i64> = manifest.val_timestamp.as_deref().map(parse_stats_cutoff);
     println!("preprocessing dataset {:?} from {:?}", name, dataset_dir);
 
     let mut specs: Vec<ReadSpec> = Vec::new();
+    let mut has_explicit_label_times = false;
+    let mut has_node_seeds = false;
 
     let mut db_specs: Vec<ReadSpec> = Vec::new();
     for entry in glob(&format!("{}/db/*.parquet", dataset_dir.display())).unwrap() {
@@ -384,6 +465,11 @@ pub fn main(cli: Cli) {
             pcol_name: spec.pkey,
             fcol_name_to_ptable_name: spec.fkeys,
             tcol_name: spec.time_col,
+            hide_time_col: false,
+            label_time_col: None,
+            seed_col: None,
+            unquotable: false,
+            always_quotable: false,
         });
     }
     db_specs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -406,6 +492,15 @@ pub fn main(cli: Cli) {
             if tm.task_type.as_deref() == Some("recommendation") {
                 continue;
             }
+            if tm.label_time_col.is_some()
+                || !tm.unquotable_splits.is_empty()
+                || !tm.always_quotable_splits.is_empty()
+            {
+                has_explicit_label_times = true;
+            }
+            if tm.seed_col.is_some() {
+                has_node_seeds = true;
+            }
             let task_name = task_dir.file_name().unwrap().to_str().unwrap().to_string();
             let fkeys = tm.fkeys();
             let mut splits: Vec<&str> = Vec::new();
@@ -424,6 +519,11 @@ pub fn main(cli: Cli) {
                         pcol_name: None,
                         fcol_name_to_ptable_name: fkeys.clone(),
                         tcol_name: tm.time_col.clone(),
+                        hide_time_col: tm.hide_time_col,
+                        label_time_col: tm.label_time_col.clone(),
+                        seed_col: tm.seed_col.clone(),
+                        unquotable: tm.unquotable_splits.iter().any(|s| s == stem),
+                        always_quotable: tm.always_quotable_splits.iter().any(|s| s == stem),
                     });
                 }
             }
@@ -444,7 +544,11 @@ pub fn main(cli: Cli) {
             }
             tasks_meta.push(task_meta);
         }
-        task_specs.sort_by(|a, b| a.path.cmp(&b.path));
+        task_specs.sort_by(|a, b| {
+            a.table_name
+                .cmp(&b.table_name)
+                .then_with(|| split_rank(&a.table_type).cmp(&split_rank(&b.table_type)))
+        });
         num_task_tables = task_specs.len();
         specs.extend(task_specs);
     }
@@ -479,6 +583,7 @@ pub fn main(cli: Cli) {
             &pcol_name,
             &fcol_name_to_ptable_name,
             &tcol_name,
+            stats_cutoff,
         );
 
         println!(
@@ -516,6 +621,11 @@ pub fn main(cli: Cli) {
                 pcol_name,
                 fcol_name_to_ptable_name,
                 tcol_name,
+                hide_time_col: spec.hide_time_col,
+                label_time_col: spec.label_time_col,
+                seed_col: spec.seed_col,
+                unquotable: spec.unquotable,
+                always_quotable: spec.always_quotable,
                 node_idx_offset: num_rows_sum,
             },
         );
@@ -531,23 +641,19 @@ pub fn main(cli: Cli) {
 
     println!("computing column stats...");
     let tic = Instant::now();
-    let stats_cutoff: Option<i64> = manifest.val_timestamp.as_deref().map(|s| {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .unwrap_or_else(|e| panic!("failed to parse val_timestamp {:?}: {}", s, e))
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_nanos_opt()
-            .unwrap()
-    });
     let mut dt_cnt: usize = 0;
     let mut dt_mean: f64 = 0.0;
     let mut dt_m2: f64 = 0.0;
 
-    for ((_, table_type), table) in table_map.iter_mut() {
+    let mut ordered_keys: Vec<(String, TableType)> = table_map.keys().cloned().collect();
+    ordered_keys.sort_by_key(|k| table_map[k].node_idx_offset);
+
+    for key in &ordered_keys {
+        let (_, table_type) = key;
         if matches!(table_type, TableType::Val | TableType::Test) {
             continue;
         }
+        let table = table_map.get_mut(key).unwrap();
         let stats_df = match (table_type, stats_cutoff, &table.tcol_name) {
             (TableType::Db, Some(cutoff), Some(tcol_name)) => {
                 let tcol = table.df.column(tcol_name).unwrap();
@@ -571,6 +677,17 @@ pub fn main(cli: Cli) {
             _ => table.df.clone(),
         };
         for col in stats_df.iter() {
+            let cname = col.name().as_str();
+            let hidden = table.label_time_col.as_deref() == Some(cname)
+                || table.seed_col.as_deref() == Some(cname)
+                || (table.hide_time_col && table.tcol_name.as_deref() == Some(cname));
+            if hidden {
+                table.col_stats.push(ColStat {
+                    mean: 0.0,
+                    std: 1.0,
+                });
+                continue;
+            }
             let col = col.rechunk();
             match col.dtype() {
                 DataType::Boolean => {
@@ -674,8 +791,13 @@ pub fn main(cli: Cli) {
     let mut p2f_adj = Adj {
         adj: vec![Vec::new(); num_rows_sum as usize],
     };
+    let mut timestamps_us = vec![i64::MIN; num_rows_sum as usize];
+    let mut label_times_us = vec![i64::MIN; num_rows_sum as usize];
+    let mut node_seeds = vec![0u64; num_rows_sum as usize];
 
-    for ((_table_name, table_type), table) in &table_map {
+    for key in &ordered_keys {
+        let (_, table_type) = key;
+        let table = &table_map[key];
         if cli.skip_db && table_type == &TableType::Db {
             println!(
                 "skipping table {} of type {:?}",
@@ -688,6 +810,44 @@ pub fn main(cli: Cli) {
         let table_name_idx = *text_to_idx
             .entry(table.table_name.clone())
             .or_insert_with(|| l);
+
+        for r in 0..table.df.height() {
+            let node_idx =
+                i32::try_from(table.node_idx_offset + r as i64).expect("node index overflow");
+            let idx = node_idx as usize;
+            let node = &mut node_vec[idx];
+            node.is_task_node = table_type != &TableType::Db;
+            node.node_idx = node_idx;
+            node.table_name_idx = table_name_idx;
+            node.timestamp = table
+                .tcol_name
+                .as_deref()
+                .and_then(|c| read_timestamp(&table.df, c, r));
+            let ts_us = table
+                .tcol_name
+                .as_deref()
+                .and_then(|c| read_timestamp_us(&table.df, c, r))
+                .unwrap_or(i64::MIN);
+            timestamps_us[idx] = ts_us;
+            label_times_us[idx] = if table_type == &TableType::Db {
+                ts_us
+            } else if table.unquotable {
+                i64::MAX
+            } else if table.always_quotable {
+                i64::MIN
+            } else if let Some(ltcol) = table.label_time_col.as_deref() {
+                read_timestamp_us(&table.df, ltcol, r).unwrap_or(i64::MAX)
+            } else {
+                ts_us
+            };
+            if let Some(scol) = table.seed_col.as_deref()
+                && let Ok(col) = table.df.column(scol)
+                && let Ok(val) = col.get(r)
+                && let Some(seed) = anyvalue_to_u64(&val)
+            {
+                node_seeds[idx] = seed;
+            }
+        }
 
         for (col, col_stat) in table.df.iter().zip(&table.col_stats) {
             let col = col.rechunk();
@@ -708,6 +868,14 @@ pub fn main(cli: Cli) {
             } else {
                 col
             };
+
+            let col_is_hidden = table.label_time_col.as_deref() == Some(col.name().as_str())
+                || table.seed_col.as_deref() == Some(col.name().as_str())
+                || (table.hide_time_col && table.tcol_name.as_deref() == Some(col.name().as_str()));
+            if col_is_hidden {
+                pbar.inc(col.len() as u64);
+                continue;
+            }
 
             let col_name = format!("{} of {}", col.name(), table.table_name.clone());
             let l = text_to_idx.len() as i32;
@@ -964,7 +1132,11 @@ pub fn main(cli: Cli) {
     println!("sorting p2f edges by timestamp...");
     let tic_sort = Instant::now();
     for edges in &mut p2f_adj.adj {
-        edges.sort_by_key(|edge| edge.timestamp);
+        if has_explicit_label_times {
+            edges.sort_by_key(|edge| label_times_us[edge.node_idx as usize]);
+        } else {
+            edges.sort_by_key(|edge| timestamps_us[edge.node_idx as usize]);
+        }
     }
     println!("sorted p2f edges in {:?}", tic_sort.elapsed());
 
@@ -973,6 +1145,28 @@ pub fn main(cli: Cli) {
     let mut writer = BufWriter::new(file);
     let bytes = rkyv::to_bytes::<Error>(&p2f_adj).unwrap();
     writer.write_all(&bytes).unwrap();
+
+    {
+        let file = fs::File::create(format!("{}/timestamps_us.bin", pre_path)).unwrap();
+        let mut writer = BufWriter::new(file);
+        for &v in &timestamps_us {
+            writer.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
+    if has_explicit_label_times {
+        let file = fs::File::create(format!("{}/label_times_us.bin", pre_path)).unwrap();
+        let mut writer = BufWriter::new(file);
+        for &v in &label_times_us {
+            writer.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
+    if has_node_seeds {
+        let file = fs::File::create(format!("{}/node_seeds.bin", pre_path)).unwrap();
+        let mut writer = BufWriter::new(file);
+        for &v in &node_seeds {
+            writer.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
     println!("done in {:?}.", tic.elapsed());
 
     let source = cli

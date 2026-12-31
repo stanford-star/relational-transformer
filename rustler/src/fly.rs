@@ -46,7 +46,7 @@ unsafe fn alloc_zeroed_vec<T>(len: usize) -> Vec<T> {
     unsafe { Vec::from_raw_parts(ptr as *mut T, len, len) }
 }
 
-const MAX_F2P_NBRS: usize = 5;
+pub const MAX_F2P_NBRS: usize = 16;
 
 fn fmt_thousands(n: usize) -> String {
     let s = n.to_string();
@@ -320,9 +320,50 @@ struct Dataset {
     p2f_adj_mmap: Mmap,
     offsets: Vec<i64>,
     table_info: HashMap<String, TableInfo>,
+    timestamps_us_mmap: Option<Mmap>,
+    label_times_us_mmap: Option<Mmap>,
+    node_seeds_mmap: Option<Mmap>,
 
     #[cfg(feature = "vecdb")]
     vector_db: Option<HashMap<String, VectorDbEntry>>,
+}
+
+impl Dataset {
+    fn has_label_times(&self) -> bool {
+        self.label_times_us_mmap.is_some()
+    }
+
+    fn node_ts_us(&self, idx: i32) -> Option<i64> {
+        if let Some(m) = &self.timestamps_us_mmap {
+            let (pref, vals, suf) = unsafe { m.align_to::<i64>() };
+            assert!(pref.is_empty() && suf.is_empty());
+            let v = vals[idx as usize];
+            if v == i64::MIN { None } else { Some(v) }
+        } else {
+            get_node(self, idx)
+                .timestamp
+                .as_ref()
+                .map(|t| i32::from(*t) as i64 * 1_000_000)
+        }
+    }
+
+    fn node_vis_us(&self, idx: i32) -> Option<i64> {
+        if let Some(m) = &self.label_times_us_mmap {
+            let (pref, vals, suf) = unsafe { m.align_to::<i64>() };
+            assert!(pref.is_empty() && suf.is_empty());
+            let v = vals[idx as usize];
+            if v == i64::MIN { None } else { Some(v) }
+        } else {
+            self.node_ts_us(idx)
+        }
+    }
+
+    fn node_seed(&self, idx: i32) -> Option<u64> {
+        let m = self.node_seeds_mmap.as_ref()?;
+        let (pref, vals, suf) = unsafe { m.align_to::<u64>() };
+        assert!(pref.is_empty() && suf.is_empty());
+        Some(vals[idx as usize])
+    }
 }
 
 struct Item {
@@ -356,10 +397,11 @@ pub struct Sampler {
     target_columns: Vec<i32>,
     columns_to_drop: Vec<Vec<i32>>,
 
-    cutoff_timestamps: Vec<Option<i32>>,
+    cutoff_timestamps: Vec<Option<i64>>,
     items_per_task: i64,
     dataset_tuples: Vec<(String, String, i32, i32)>,
     table_ranges: Vec<(i32, i32)>,
+    table_range_sorted: Vec<bool>,
     quiet: bool,
 
     legacy_boolean: bool,
@@ -394,7 +436,7 @@ impl Sampler {
         context_seed: u64,
         target_columns: Vec<i32>,
         columns_to_drop: Vec<Vec<i32>>,
-        cutoff_timestamps: Vec<Option<i32>>,
+        cutoff_timestamps: Vec<Option<i64>>,
         items_per_task: i64,
         quiet: bool,
         ignore_data_errors: bool,
@@ -531,7 +573,7 @@ impl Sampler {
         context_seed: u64,
         target_columns: Vec<i32>,
         columns_to_drop: Vec<Vec<i32>>,
-        cutoff_timestamps: Vec<Option<i32>>,
+        cutoff_timestamps: Vec<Option<i64>>,
         items_per_task: i64,
         quiet: bool,
         ignore_data_errors: bool,
@@ -615,13 +657,15 @@ impl Sampler {
             columns_to_drop,
             cutoff_timestamps,
             table_ranges,
+            table_range_sorted,
             rust_skipped,
         ) = {
             let mut kept_tuples: Vec<(String, String, i32, i32)> = Vec::new();
             let mut kept_targets: Vec<i32> = Vec::new();
             let mut kept_drops: Vec<Vec<i32>> = Vec::new();
-            let mut kept_cutoffs: Vec<Option<i32>> = Vec::new();
+            let mut kept_cutoffs: Vec<Option<i64>> = Vec::new();
             let mut kept_ranges: Vec<(i32, i32)> = Vec::new();
+            let mut kept_sorted: Vec<bool> = Vec::new();
             let mut skipped: usize = 0;
             for (i, tuple) in dataset_tuples.into_iter().enumerate() {
                 let (ref db_name, ref table_name, _, _) = tuple;
@@ -632,6 +676,21 @@ impl Sampler {
                     let dataset = datasets_ref.get(&db).unwrap_or_else(|| {
                         panic!("db {} was dropped (its files could not be loaded)", db)
                     });
+                    if dataset.has_label_times() {
+                        let key = if dataset.table_info.contains_key(&format!("{table}:Train")) {
+                            format!("{table}:Train")
+                        } else {
+                            format!("{table}:Db")
+                        };
+                        if let Some(info) = dataset.table_info.get(&key) {
+                            let start = info.node_idx_offset;
+                            let end = start + info.num_nodes;
+                            let is_sorted = (start..end)
+                                .map(|idx| dataset.node_vis_us(idx))
+                                .is_sorted();
+                            return ((start, end), is_sorted);
+                        }
+                    }
                     let mut range_start = i32::MAX;
                     let mut range_end = i32::MIN;
                     for (key, info) in &dataset.table_info {
@@ -648,7 +707,7 @@ impl Sampler {
                         table,
                         db,
                     );
-                    (range_start, range_end)
+                    ((range_start, range_end), false)
                 });
                 let result = if ignore_data_errors {
                     std::panic::catch_unwind(compute)
@@ -656,12 +715,13 @@ impl Sampler {
                     Ok(compute())
                 };
                 match result {
-                    Ok(range) => {
+                    Ok((range, is_sorted)) => {
                         kept_tuples.push(tuple);
                         kept_targets.push(target_columns[i]);
                         kept_drops.push(columns_to_drop[i].clone());
                         kept_cutoffs.push(cutoff_timestamps[i]);
                         kept_ranges.push(range);
+                        kept_sorted.push(is_sorted);
                     }
                     Err(panic_info) => {
                         if local_rank == 0 && !quiet {
@@ -685,6 +745,7 @@ impl Sampler {
                 kept_drops,
                 kept_cutoffs,
                 kept_ranges,
+                kept_sorted,
                 skipped,
             )
         };
@@ -727,6 +788,7 @@ impl Sampler {
             items_per_task,
             dataset_tuples,
             table_ranges,
+            table_range_sorted,
             quiet,
             legacy_boolean,
             timeout_per_item,
@@ -792,6 +854,16 @@ impl Sampler {
         let table_info_file = fs::File::open(&table_info_path).unwrap();
         let table_info: HashMap<String, TableInfo> =
             serde_json::from_reader(BufReader::new(table_info_file)).unwrap();
+
+        let map_opt = |filename: &str| -> Option<Mmap> {
+            let p = format!("{}/{}", pre_path, filename);
+            fs::File::open(&p)
+                .ok()
+                .map(|f| unsafe { mmap_opts.map(&f).unwrap() })
+        };
+        let timestamps_us_mmap = map_opt("timestamps_us.bin");
+        let label_times_us_mmap = map_opt("label_times_us.bin");
+        let node_seeds_mmap = map_opt("node_seeds.bin");
 
         #[cfg(not(feature = "vecdb"))]
         assert!(
@@ -859,6 +931,9 @@ impl Sampler {
                 p2f_adj_mmap,
                 offsets,
                 table_info,
+                timestamps_us_mmap,
+                label_times_us_mmap,
+                node_seeds_mmap,
                 #[cfg(feature = "vecdb")]
                 vector_db,
             },
@@ -1076,8 +1151,11 @@ impl Sampler {
         }
 
         let step_seed: u64 = StdRng::seed_from_u64(self.context_seed + step).random();
+        let item_seed: u64 = dataset
+            .node_seed(target_node_idx)
+            .unwrap_or(target_node_idx as u64);
 
-        let mut seq_rng = StdRng::seed_from_u64(step_seed + target_node_idx as u64);
+        let mut seq_rng = StdRng::seed_from_u64(step_seed.wrapping_add(item_seed));
         let mask_prob = seq_rng.random::<f64>() * self.mask_prob_max;
 
         let valid_local_ctx_size_list: Vec<usize> = self
@@ -1107,6 +1185,7 @@ impl Sampler {
                 dataset,
                 target_node_idx,
                 target_node,
+                item_seed,
                 self.num_walks,
                 self.walk_length,
                 step_seed,
@@ -1121,20 +1200,18 @@ impl Sampler {
         let priority: HashMap<i32, u64> = visited_sorted
             .iter()
             .map(|&n| {
+                let nseed = dataset.node_seed(n).unwrap_or(n as u64);
                 (
                     n,
-                    StdRng::seed_from_u64(step_seed.wrapping_add(n as u64)).random::<u64>(),
+                    StdRng::seed_from_u64(step_seed.wrapping_add(nseed)).random::<u64>(),
                 )
             })
             .collect();
         check_deadline(deadline);
         if prefer_latest {
-            let ts_of: HashMap<i32, Option<i32>> = visited_sorted
+            let ts_of: HashMap<i32, Option<i64>> = visited_sorted
                 .iter()
-                .map(|&n| {
-                    let ts = get_node(dataset, n).timestamp.as_ref().map(|t| (*t).into());
-                    (n, ts)
-                })
+                .map(|&n| (n, dataset.node_ts_us(n)))
                 .collect();
             visited_sorted.sort_by(|a, b| {
                 ts_of[b]
@@ -1152,9 +1229,27 @@ impl Sampler {
         check_deadline(deadline);
 
         let (range_start, range_end) = self.table_ranges[item.dataset_idx as usize];
-        let total_table = (range_end - range_start) as usize;
+        let target_bound = temporal_bound_us(dataset.node_ts_us(target_node_idx), cutoff);
+        let effective_end = if self.table_range_sorted[item.dataset_idx as usize] {
+            let n = (range_end - range_start) as usize;
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if node_quotable_us(dataset, range_start + mid as i32, target_node_idx, target_bound)
+                {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            range_start + lo as i32
+        } else {
+            range_end
+        };
+        let total_table = (effective_end - range_start) as usize;
         let fallback_seed = step_seed
-            .wrapping_add(target_node_idx as u64)
+            .wrapping_add(item_seed)
             .wrapping_add(0xA5A5_A5A5_A5A5_A5A5);
 
         let mut visited_in_ctx: HashSet<i32> = HashSet::with_capacity(ctx_len);
@@ -1164,7 +1259,7 @@ impl Sampler {
 
         let mut bfs_rng = StdRng::seed_from_u64(
             step_seed
-                .wrapping_add(target_node_idx as u64)
+                .wrapping_add(item_seed)
                 .wrapping_add(0xB0B0_B0B0_B0B0_B0B0),
         );
 
@@ -1213,7 +1308,7 @@ impl Sampler {
                                 item.table_name
                             )
                         });
-                    let mut vdb = VectorDbStream::new(entry, target_node_idx, target_node, cutoff);
+                    let mut vdb = VectorDbStream::new(entry, dataset, target_node_idx, cutoff);
                     while let Some(seed_node_idx) = vdb.next(dataset) {
                         check_deadline(deadline);
                         if seed_label_missing(get_node(dataset, seed_node_idx), target_column) {
@@ -1302,33 +1397,26 @@ impl Sampler {
                 .map(|off| range_start + off as i32)
                 .collect();
             if prefer_latest {
-                let bound =
-                    temporal_bound(target_node.timestamp.as_ref().map(|t| (*t).into()), cutoff);
                 fallback_order.retain(|&n| {
                     if n == target_node_idx || tier1_seen.contains(&n) {
                         return false;
                     }
                     let node = get_node(dataset, n);
-                    !past_bound(node, bound)
-                        && !same_horizon_task_row(node, target_node)
+                    node_quotable_us(dataset, n, target_node_idx, target_bound)
                         && !seed_label_missing(node, target_column)
                 });
                 check_deadline(deadline);
-                let ts_of: HashMap<i32, Option<i32>> = fallback_order
+                let ts_of: HashMap<i32, Option<i64>> = fallback_order
                     .iter()
-                    .map(|&n| {
-                        (
-                            n,
-                            get_node(dataset, n).timestamp.as_ref().map(|t| (*t).into()),
-                        )
-                    })
+                    .map(|&n| (n, dataset.node_ts_us(n)))
                     .collect();
                 let prio: HashMap<i32, u64> = fallback_order
                     .iter()
                     .map(|&n| {
+                        let nseed = dataset.node_seed(n).unwrap_or(n as u64);
                         (
                             n,
-                            StdRng::seed_from_u64(step_seed.wrapping_add(n as u64)).random::<u64>(),
+                            StdRng::seed_from_u64(step_seed.wrapping_add(nseed)).random::<u64>(),
                         )
                     })
                     .collect();
@@ -1347,11 +1435,7 @@ impl Sampler {
 
                 let seed_node = get_node(dataset, seed_node_idx);
 
-                if past_bound(
-                    seed_node,
-                    temporal_bound(target_node.timestamp.as_ref().map(|t| (*t).into()), cutoff),
-                ) || same_horizon_task_row(seed_node, target_node)
-                {
+                if !node_quotable_us(dataset, seed_node_idx, target_node_idx, target_bound) {
                     continue;
                 }
                 if seed_label_missing(seed_node, target_column) {
@@ -1382,7 +1466,7 @@ impl Sampler {
 
         let mut rng = StdRng::seed_from_u64(
             step_seed
-                .wrapping_add(target_node_idx as u64)
+                .wrapping_add(item_seed)
                 .wrapping_add(0xC0C0_C0C0_C0C0_C0C0),
         );
         let mut seq_i = 0;
@@ -1422,21 +1506,21 @@ impl Sampler {
         dataset: &Dataset,
         source_idx: i32,
         source_node: &ArchivedNode,
+        item_seed: u64,
         num_walks: usize,
         max_walk_length: usize,
         step_seed: u64,
-        cutoff: Option<i32>,
+        cutoff: Option<i64>,
         deadline: Instant,
     ) -> HashMap<i32, usize> {
         let mut rng = StdRng::seed_from_u64(
             step_seed
-                .wrapping_add(source_idx as u64)
+                .wrapping_add(item_seed)
                 .wrapping_add(0xD0D0_D0D0_D0D0_D0D0),
         );
 
-        let bound = temporal_bound(source_node.timestamp.as_ref().map(|t| (*t).into()), cutoff);
-
-        let target_ts: Option<i32> = source_node.timestamp.as_ref().map(|t| (*t).into());
+        let target_ts: Option<i64> = dataset.node_ts_us(source_idx);
+        let bound = temporal_bound_us(target_ts, cutoff);
 
         let mut similar_node_visits: HashMap<i32, usize> = HashMap::new();
 
@@ -1449,8 +1533,7 @@ impl Sampler {
 
                 if current_node.table_name_idx == source_node.table_name_idx
                     && current_idx != source_idx
-                    && !past_bound(current_node, bound)
-                    && !same_horizon_task_row(current_node, source_node)
+                    && node_quotable_us(dataset, current_idx, source_idx, bound)
                 {
                     *similar_node_visits.entry(current_idx).or_insert(0) += 1;
                 }
@@ -1477,26 +1560,26 @@ impl Sampler {
         &self,
         dataset: &Dataset,
         current_idx: i32,
-        bound: Option<i32>,
-        target_ts: Option<i32>,
+        bound: Option<i64>,
+        target_ts: Option<i64>,
         rng: &mut StdRng,
     ) -> Option<i32> {
         let current_node = get_node(dataset, current_idx);
         let p2f_edges = get_p2f_edges(dataset, current_idx);
 
-        let valid_p2f_count = if bound.is_some() {
+        let valid_p2f_count = if bound.is_some() || dataset.has_label_times() {
             p2f_edges
                 .as_slice()
-                .partition_point(|edge| edge_visible(edge, bound, target_ts))
+                .partition_point(|edge| edge_visible_us(dataset, edge, bound, target_ts))
         } else {
             p2f_edges.len()
         };
 
         let f2p_edges = current_node.f2p_edges.as_slice();
-        let valid_f2p_count = if bound.is_some() {
+        let valid_f2p_count = if bound.is_some() || dataset.has_label_times() {
             f2p_edges
                 .iter()
-                .filter(|edge| edge_visible(edge, bound, target_ts))
+                .filter(|edge| edge_visible_us(dataset, edge, bound, target_ts))
                 .count()
         } else {
             f2p_edges.len()
@@ -1512,7 +1595,7 @@ impl Sampler {
             Some(
                 f2p_edges
                     .iter()
-                    .filter(|edge| edge_visible(edge, bound, target_ts))
+                    .filter(|edge| edge_visible_us(dataset, edge, bound, target_ts))
                     .nth(rand_idx)
                     .unwrap()
                     .node_idx
@@ -1603,8 +1686,8 @@ impl Sampler {
         dataset: &Dataset,
         start_idx: i32,
         rng: &mut StdRng,
-        cutoff: Option<i32>,
-        target_ts: Option<i32>,
+        cutoff: Option<i64>,
+        target_ts: Option<i64>,
         local_ctx_size: usize,
         bfs_width: usize,
         visited_at_depth: &mut HashMap<i32, usize>,
@@ -1613,7 +1696,7 @@ impl Sampler {
         let mut result: Vec<(i32, usize)> = Vec::with_capacity(128);
 
         let start_node = get_node(dataset, start_idx);
-        let bound = temporal_bound(start_node.timestamp.as_ref().map(|t| (*t).into()), cutoff);
+        let bound = temporal_bound_us(dataset.node_ts_us(start_idx), cutoff);
         let mut num_cells = 0;
 
         let mut f2p_ftr: Vec<(usize, i32)> = Vec::with_capacity(64);
@@ -1655,7 +1738,7 @@ impl Sampler {
             result.push((node_idx, depth));
 
             for edge in node.f2p_edges.iter() {
-                if !edge_visible(edge, bound, target_ts) {
+                if !edge_visible_us(dataset, edge, bound, target_ts) {
                     continue;
                 }
                 f2p_ftr.push((depth + 1, edge.node_idx.into()));
@@ -1663,10 +1746,10 @@ impl Sampler {
 
             let p2f_edges = get_p2f_edges(dataset, node_idx);
 
-            let valid_edges = if bound.is_some() {
+            let valid_edges = if bound.is_some() || dataset.has_label_times() {
                 p2f_edges
                     .as_slice()
-                    .partition_point(|edge| edge_visible(edge, bound, target_ts))
+                    .partition_point(|edge| edge_visible_us(dataset, edge, bound, target_ts))
             } else {
                 p2f_edges
                     .as_slice()
@@ -1730,7 +1813,7 @@ fn extend_with_seed_bfs(
     target_node: &ArchivedNode,
     target_column: i32,
     columns_to_drop: &[i32],
-    cutoff: Option<i32>,
+    cutoff: Option<i64>,
     local_ctx_size: usize,
     bfs_width: usize,
     ctx_len: usize,
@@ -1740,12 +1823,14 @@ fn extend_with_seed_bfs(
     cells_to_add: &mut Vec<(i32, usize, i32, i32, i32)>,
     deadline: Instant,
 ) -> bool {
+    let target_ts = dataset.node_ts_us(target_node_idx);
+    let target_bound = temporal_bound_us(target_ts, cutoff);
     let bfs_nodes = sampler.bfs_collect_nodes(
         dataset,
         seed_node_idx,
         bfs_rng,
         cutoff,
-        target_node.timestamp.as_ref().map(|t| (*t).into()),
+        target_ts,
         local_ctx_size,
         bfs_width,
         visited_at_depth,
@@ -1761,7 +1846,10 @@ fn extend_with_seed_bfs(
 
         let node = get_node(dataset, bfs_node_idx);
 
-        if bfs_node_idx != target_node_idx && same_horizon_task_row(node, target_node) {
+        if bfs_node_idx != target_node_idx
+            && node.is_task_node
+            && !node_quotable_us(dataset, bfs_node_idx, target_node_idx, target_bound)
+        {
             continue;
         }
 
@@ -1796,7 +1884,7 @@ fn extend_with_seed_bfs(
 struct VectorDbStream<'a> {
     entry: &'a VectorDbEntry,
     target_node_idx: i32,
-    target_ts: Option<i32>,
+    target_ts: Option<i64>,
     query: &'a [f32],
 
     buffer: Vec<i32>,
@@ -1815,9 +1903,9 @@ const VDB_INIT_K: usize = 64;
 impl<'a> VectorDbStream<'a> {
     fn new(
         entry: &'a VectorDbEntry,
+        dataset: &Dataset,
         target_node_idx: i32,
-        target_node: &ArchivedNode,
-        cutoff: Option<i32>,
+        cutoff: Option<i64>,
     ) -> Self {
         let local_offset = target_node_idx - entry.node_idx_offset;
         assert!(
@@ -1834,7 +1922,7 @@ impl<'a> VectorDbStream<'a> {
             "FAISS vectors mmap is not f32-aligned"
         );
         let query = &vectors[local_idx * entry.dim..(local_idx + 1) * entry.dim];
-        let target_ts = temporal_bound(target_node.timestamp.as_ref().map(|t| (*t).into()), cutoff);
+        let target_ts = temporal_bound_us(dataset.node_ts_us(target_node_idx), cutoff);
         Self {
             entry,
             target_node_idx,
@@ -1896,13 +1984,8 @@ impl<'a> VectorDbStream<'a> {
                 continue;
             }
 
-            if let Some(target_ts) = self.target_ts {
-                let node = get_node(dataset, global_idx);
-                if let Some(ts) = node.timestamp.as_ref()
-                    && i32::from(*ts) > target_ts
-                {
-                    continue;
-                }
+            if !node_quotable_us(dataset, global_idx, self.target_node_idx, self.target_ts) {
+                continue;
             }
             self.buffer.push(global_idx);
         }
@@ -1915,7 +1998,7 @@ impl<'a> VectorDbStream<'a> {
 
 const PREFER_LATEST_OVERSAMPLE: usize = 4;
 
-fn temporal_bound(target_ts: Option<i32>, cutoff: Option<i32>) -> Option<i32> {
+fn temporal_bound_us(target_ts: Option<i64>, cutoff: Option<i64>) -> Option<i64> {
     match (target_ts, cutoff) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, None) => a,
@@ -1923,34 +2006,61 @@ fn temporal_bound(target_ts: Option<i32>, cutoff: Option<i32>) -> Option<i32> {
     }
 }
 
-fn edge_same_horizon_task(edge: &ArchivedEdge, target_ts: Option<i32>) -> bool {
-    edge.table_type != ArchivedTableType::Db
-        && match (edge.timestamp.as_ref(), target_ts) {
-            (Some(ts), Some(t)) => i32::from(*ts) == t,
-            _ => false,
+fn edge_visible_us(
+    dataset: &Dataset,
+    edge: &ArchivedEdge,
+    bound: Option<i64>,
+    target_ts: Option<i64>,
+) -> bool {
+    let idx: i32 = edge.node_idx.into();
+    if dataset.has_label_times() {
+        let vis = dataset.node_vis_us(idx);
+        if vis == Some(i64::MAX) {
+            return false;
         }
-}
-
-fn edge_visible(edge: &ArchivedEdge, bound: Option<i32>, target_ts: Option<i32>) -> bool {
-    !edge_past_bound(edge, bound) && !edge_same_horizon_task(edge, target_ts)
-}
-
-fn same_horizon_task_row(node: &ArchivedNode, target: &ArchivedNode) -> bool {
-    node.is_task_node && target.timestamp.is_some() && node.timestamp == target.timestamp
-}
-
-fn past_bound(node: &ArchivedNode, bound: Option<i32>) -> bool {
-    match (node.timestamp.as_ref(), bound) {
-        (Some(ts), Some(b)) => i32::from(*ts) > b,
-        _ => false,
+        return match (vis, bound) {
+            (Some(ts), Some(b)) => ts <= b,
+            _ => true,
+        };
     }
+    let ts = dataset.node_ts_us(idx);
+    let past = match (ts, bound) {
+        (Some(t), Some(b)) => t > b,
+        _ => false,
+    };
+    let same_horizon = edge.table_type != ArchivedTableType::Db
+        && match (ts, target_ts) {
+            (Some(t), Some(tt)) => t == tt,
+            _ => false,
+        };
+    !past && !same_horizon
 }
 
-fn edge_past_bound(edge: &ArchivedEdge, bound: Option<i32>) -> bool {
-    match (edge.timestamp.as_ref(), bound) {
-        (Some(ts), Some(b)) => i32::from(*ts) > b,
-        _ => false,
+fn node_quotable_us(
+    dataset: &Dataset,
+    node_idx: i32,
+    target_idx: i32,
+    bound: Option<i64>,
+) -> bool {
+    if dataset.has_label_times() {
+        let vis = dataset.node_vis_us(node_idx);
+        if vis == Some(i64::MAX) {
+            return false;
+        }
+        return match (vis, bound) {
+            (Some(ts), Some(b)) => ts <= b,
+            _ => true,
+        };
     }
+    let node = get_node(dataset, node_idx);
+    let ts = dataset.node_ts_us(node_idx);
+    let target_ts = dataset.node_ts_us(target_idx);
+    let past = match (ts, bound) {
+        (Some(t), Some(b)) => t > b,
+        _ => false,
+    };
+    let same_horizon = node.is_task_node && target_ts.is_some() && ts == target_ts;
+    !past && !same_horizon
 }
 
 fn seed_label_missing(node: &ArchivedNode, target_column: i32) -> bool {

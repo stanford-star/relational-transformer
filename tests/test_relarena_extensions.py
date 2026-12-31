@@ -1,0 +1,566 @@
+import json
+import struct
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+import torch
+import yaml
+from rt.rustler import MAX_F2P_NBRS, preprocess
+
+from rt.data import RustlerDataset, get_tasks
+from rt.model import RelationalTransformer
+
+
+def _write_fake_embeddings(
+    pre_db_dir: Path, embedder: str = "all-MiniLM-L12-v2", d_text: int = 384
+) -> None:
+    texts = json.loads((pre_db_dir / "text.json").read_text())
+    rng = np.random.default_rng(0)
+    emb = rng.standard_normal((len(texts), d_text)).astype(np.float32)
+    emb_bf16 = torch.from_numpy(emb).to(torch.bfloat16).view(torch.int16).numpy()
+    (pre_db_dir / f"text_emb_{embedder}.bin").write_bytes(emb_bf16.tobytes())
+    meta_path = pre_db_dir / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta.setdefault("text_embeddings", {})[embedder] = {
+        "file": f"text_emb_{embedder}.bin",
+        "d_text": d_text,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+
+def _sample_one(
+    pre_dir: Path,
+    db_name: str,
+    split: str,
+    row: int,
+    *,
+    ctx_size: int = 256,
+    local_ctx_size: int = 128,
+    bfs_width: int = 64,
+    prefer_latest: bool = False,
+    context_seed: int = 0,
+    db_cutoff: int | None = None,
+    db_cutoff_us: int | None = None,
+) -> dict[str, np.ndarray]:
+    tasks = get_tasks(str(pre_dir), [(db_name, "task")], (split,))
+    ds = RustlerDataset(
+        tasks=tasks,
+        pre_dir=str(pre_dir),
+        global_rank=0,
+        local_rank=0,
+        world_size=1,
+        local_ctx_size_list=[min(local_ctx_size, ctx_size)],
+        bfs_width_list=[bfs_width],
+        num_walks=200,
+        walk_length=10,
+        prefer_latest_list=[prefer_latest],
+        mask_prob_max=0.0,
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        shuffle_seed=0,
+        context_seed=context_seed,
+        items_per_task=-1,
+        quiet=True,
+        ignore_data_errors=False,
+        mmap_populate=False,
+        legacy_boolean=False,
+        timeout_per_item=30.0,
+        vector_db_path=None,
+        db_cutoff=db_cutoff,
+        db_cutoff_us=db_cutoff_us,
+    )
+    info = json.loads((pre_dir / db_name / "table_info.json").read_text())
+    cap = {"train": "Train", "val": "Val", "test": "Test"}[split]
+    node_idx = info[f"task:{cap}"]["node_idx_offset"] + row
+    batch = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, ctx_size))
+    return {
+        k: (v[0].float().numpy() if v.dtype == torch.bfloat16 else v[0].numpy())
+        if isinstance(v, torch.Tensor)
+        else v
+        for k, v in batch.items()
+    }
+
+
+def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
+    tmp_path: Path,
+) -> None:
+    assert MAX_F2P_NBRS >= 8
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2021, 1, 1)
+
+    tables_manifest = {}
+    for i in range(7):
+        name = f"p{i}"
+        pl.DataFrame(
+            {"pk": [0, 1], "val": [float(i), float(i + 10)], "ts": [t0, t0]}
+        ).write_parquet(ds_dir / "db" / f"{name}.parquet")
+        tables_manifest[name] = {"pkey": "pk", "time_col": "ts"}
+
+    child_cols = {"pk": [0, 1], "x": [1.0, 2.0], "ts": [t0, t0]}
+    child_fkeys = {}
+    for i in range(7):
+        child_cols[f"fk{i}"] = [0, 1]
+        child_fkeys[f"fk{i}"] = f"p{i}"
+    pl.DataFrame(child_cols).write_parquet(ds_dir / "db" / "child.parquet")
+    tables_manifest["child"] = {"pkey": "pk", "time_col": "ts", "fkeys": child_fkeys}
+
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"name": "wide", "tables": tables_manifest})
+    )
+
+    train_df = pl.DataFrame(
+        {
+            "e0": [0, 1],
+            "e1": [0, 1],
+            "e2": [0, 1],
+            "e3": [0, 1],
+            "cutoff": [t0 + timedelta(days=1), t0 + timedelta(days=2)],
+            "vis": [t0 + timedelta(days=1), t0 + timedelta(days=2)],
+            "lt": [t0 + timedelta(days=2), t0 + timedelta(days=3)],
+            "seed": pl.Series([11, 22], dtype=pl.UInt64),
+            "y": [0.0, 1.0],
+        }
+    )
+    test_df = pl.DataFrame(
+        {
+            "e0": [0],
+            "e1": [0],
+            "e2": [0],
+            "e3": [0],
+            "cutoff": [t0 + timedelta(days=5)],
+            "vis": [t0 + timedelta(days=5)],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([33], dtype=pl.UInt64),
+            "y": [0.0],
+        }
+    )
+    train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    test_df.write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "child",
+                "entity_col": "e0",
+                "fkeys": {"e1": "p1", "e2": "p2", "e3": "p3"},
+                "target_col": "y",
+                "time_col": "vis",
+                "hide_time_col": True,
+                "label_time_col": "lt",
+                "seed_col": "seed",
+                "unquotable_splits": ["test"],
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "wide")
+
+    sample = _sample_one(pre_dir, "wide", "test", 0, ctx_size=128)
+    assert sample["f2p_nbr_idxs"].shape == (128, MAX_F2P_NBRS)
+    f2p_row = sample["f2p_nbr_idxs"][0]
+    assert int((f2p_row >= 0).sum()) == 4
+
+    col_index = json.loads((pre_dir / "wide" / "column_index.json").read_text())
+    assert "vis of task" not in col_index
+    assert "lt of task" not in col_index
+    assert "seed of task" not in col_index
+    assert "cutoff of task" in col_index
+
+
+def test_microsecond_db_and_label_time_and_fresh_context_unquotable_test(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t = datetime(2022, 6, 1, 12, 0, 0, 500_000)
+    us = timedelta(microseconds=1)
+
+    pl.DataFrame(
+        {"pk": [0], "name": ["e0"], "published_time": [datetime(2022, 1, 1)]}
+    ).write_parquet(ds_dir / "db" / "entities.parquet")
+    pl.DataFrame(
+        {
+            "pk": [0, 1, 2, 3],
+            "eid": [0, 0, 0, 0],
+            "val": [10.0, 20.0, 30.0, 40.0],
+            "published_time": [t - us, t, t + us, t + timedelta(days=5)],
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "micro",
+                "val_timestamp": t.isoformat(timespec="microseconds"),
+                "tables": {
+                    "entities": {"pkey": "pk", "time_col": "published_time"},
+                    "events": {
+                        "pkey": "pk",
+                        "time_col": "published_time",
+                        "fkeys": {"eid": "entities"},
+                    },
+                },
+            }
+        )
+    )
+
+    train_df = pl.DataFrame(
+        {
+            "eid": [0, 0],
+            "cutoff": [t - timedelta(days=2), t - timedelta(days=1)],
+            "vis": [t - timedelta(days=2), t - timedelta(days=1)],
+            "lt": [t, t + us],
+            "seed": pl.Series([1, 2], dtype=pl.UInt64),
+            "y": [100.0, 200.0],
+        }
+    )
+    test_df = pl.DataFrame(
+        {
+            "eid": [0, 0],
+            "cutoff": [t, t + timedelta(days=10)],
+            "vis": [t, t + timedelta(days=10)],
+            "lt": pl.Series([None, None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([3, 4], dtype=pl.UInt64),
+            "y": [0.0, 0.0],
+        }
+    )
+    train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    test_df.write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "entities",
+                "entity_col": "eid",
+                "target_col": "y",
+                "time_col": "vis",
+                "hide_time_col": True,
+                "label_time_col": "lt",
+                "seed_col": "seed",
+                "unquotable_splits": ["test"],
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "micro")
+
+    info = json.loads((pre_dir / "micro" / "table_info.json").read_text())
+    ev_off = info["events:Db"]["node_idx_offset"]
+    tr_off = info["task:Train"]["node_idx_offset"]
+    te_off = info["task:Test"]["node_idx_offset"]
+    assert tr_off < te_off
+
+    s0 = _sample_one(pre_dir, "micro", "test", 0, ctx_size=128)
+    seen0 = set(s0["node_idxs"][~s0["is_padding"]].tolist())
+    assert ev_off + 0 in seen0
+    assert ev_off + 1 in seen0
+    assert ev_off + 2 not in seen0
+    assert ev_off + 3 not in seen0
+    assert tr_off + 0 in seen0
+    assert tr_off + 1 not in seen0
+    assert te_off + 1 not in seen0
+
+    s1 = _sample_one(pre_dir, "micro", "test", 1, ctx_size=128)
+    seen1 = set(s1["node_idxs"][~s1["is_padding"]].tolist())
+    assert ev_off + 3 in seen1
+    assert tr_off + 0 in seen1
+    assert tr_off + 1 in seen1
+    assert te_off + 0 not in seen1
+
+    t_utc = t.replace(tzinfo=timezone.utc)
+    t_us = int(t_utc.timestamp() * 1_000_000)
+    assert s0["timestamps"][0] == int(t_utc.timestamp())
+    ts_raw = (pre_dir / "micro" / "timestamps_us.bin").read_bytes()
+    ts_vals = struct.unpack(f"<{len(ts_raw) // 8}q", ts_raw)
+    assert ts_vals[ev_off + 1] == t_us
+    assert ts_vals[ev_off + 1] + 1 == ts_vals[ev_off + 2]
+
+
+def test_grouped_split_always_quotable_train_and_non_transductive_test(
+    tmp_path: Path,
+) -> None:
+    t = datetime(2022, 1, 10)
+
+    def build_and_sample(
+        test_rows: pl.DataFrame, target_pos: int, tag: str
+    ) -> dict[str, np.ndarray]:
+        ds_dir = tmp_path / f"ds_{tag}"
+        (ds_dir / "db").mkdir(parents=True)
+        (ds_dir / "tasks" / "task").mkdir(parents=True)
+        pl.DataFrame(
+            {
+                "pk": [0, 1, 2, 3],
+                "feat": [1.0, 2.0, 3.0, 4.0],
+                "published_time": [t] * 4,
+            }
+        ).write_parquet(ds_dir / "db" / "items.parquet")
+        (ds_dir / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "grp",
+                    "val_timestamp": t.isoformat(timespec="microseconds"),
+                    "tables": {"items": {"pkey": "pk", "time_col": "published_time"}},
+                }
+            )
+        )
+        train_df = pl.DataFrame(
+            {
+                "iid": [0, 1],
+                "cutoff": [t, t],
+                "vis": [t, t],
+                "lt": [t + timedelta(seconds=1), t + timedelta(seconds=1)],
+                "seed": pl.Series([100, 200], dtype=pl.UInt64),
+                "qfeat": [10.0, 20.0],
+                "y": [0.0, 1.0],
+            }
+        )
+        train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+        test_rows.write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+        (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "task",
+                    "kind": "forecast",
+                    "task_type": "binary_classification",
+                    "entity_table": "items",
+                    "entity_col": "iid",
+                    "target_col": "y",
+                    "time_col": "vis",
+                    "hide_time_col": True,
+                    "label_time_col": "lt",
+                    "seed_col": "seed",
+                    "unquotable_splits": ["test"],
+                    "always_quotable_splits": ["train"],
+                }
+            )
+        )
+        pre_dir = tmp_path / f"pre_{tag}"
+        preprocess(str(ds_dir), str(pre_dir), source="test")
+        _write_fake_embeddings(pre_dir / "grp")
+        info = json.loads((pre_dir / "grp" / "table_info.json").read_text())
+        te_off = info["task:Test"]["node_idx_offset"]
+        tr_off = info["task:Train"]["node_idx_offset"]
+        sample = _sample_one(
+            pre_dir, "grp", "test", target_pos, ctx_size=64, prefer_latest=True
+        )
+        seen = set(sample["node_idxs"][~sample["is_padding"]].tolist())
+        assert tr_off in seen or (tr_off + 1) in seen
+        other_tests = {te_off + i for i in range(test_rows.height) if i != target_pos}
+        assert seen.isdisjoint(other_tests)
+        target_id = te_off + target_pos
+        norm_nodes = np.where(
+            sample["node_idxs"] == target_id, -999, sample["node_idxs"]
+        )
+        sample["norm_nodes"] = norm_nodes
+        return sample
+
+    row_a = pl.DataFrame(
+        {
+            "iid": [2],
+            "cutoff": [t],
+            "vis": [t],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([300], dtype=pl.UInt64),
+            "qfeat": [30.0],
+            "y": [0.0],
+        }
+    )
+    row_b = pl.DataFrame(
+        {
+            "iid": [3],
+            "cutoff": [t],
+            "vis": [t],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([400], dtype=pl.UInt64),
+            "qfeat": [40.0],
+            "y": [0.0],
+        }
+    )
+    alone = build_and_sample(row_a, 0, "alone")
+    with_b_after = build_and_sample(pl.concat([row_a, row_b]), 0, "after")
+    with_b_before = build_and_sample(pl.concat([row_b, row_a]), 1, "before")
+    for other in (with_b_after, with_b_before):
+        for k in (
+            "norm_nodes",
+            "col_name_idxs",
+            "sem_types",
+            "number_values",
+            "datetime_values",
+            "is_targets",
+        ):
+            np.testing.assert_array_equal(alone[k], other[k])
+
+
+def test_val_timestamp_pre_freeze_stats_and_ensure_emittable(tmp_path: Path) -> None:
+    t0 = datetime(2022, 1, 1, 0, 0, 0)
+    t_freeze = datetime(2022, 1, 2, 12, 0, 0, 500_000)
+    us = timedelta(microseconds=1)
+
+    def run_pre(
+        post_val: float, post_const: str, tag: str
+    ) -> tuple[dict[str, np.ndarray], dict[str, int]]:
+        ds_dir = tmp_path / f"ds_{tag}"
+        (ds_dir / "db").mkdir(parents=True)
+        (ds_dir / "tasks" / "task").mkdir(parents=True)
+        pl.DataFrame(
+            {
+                "pk": [0, 1, 2],
+                "x": [1.0, 3.0, post_val],
+                "c": ["same", "same", post_const],
+                "published_time": [t0, t_freeze, t_freeze + us],
+            }
+        ).write_parquet(ds_dir / "db" / "items.parquet")
+        (ds_dir / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "stats",
+                    "val_timestamp": t_freeze.isoformat(timespec="microseconds"),
+                    "tables": {"items": {"pkey": "pk", "time_col": "published_time"}},
+                }
+            )
+        )
+        train_df = pl.DataFrame(
+            {
+                "iid": [0, 1],
+                "cutoff": [t0, t_freeze],
+                "vis": [t0, t_freeze],
+                "lt": [t0 + timedelta(hours=1), t_freeze + timedelta(hours=1)],
+                "seed": pl.Series([1, 2], dtype=pl.UInt64),
+                "y": [0.0, 1.0],
+            }
+        )
+        train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+        (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "task",
+                    "kind": "forecast",
+                    "task_type": "binary_classification",
+                    "entity_table": "items",
+                    "entity_col": "iid",
+                    "target_col": "y",
+                    "time_col": "vis",
+                    "hide_time_col": True,
+                    "label_time_col": "lt",
+                    "seed_col": "seed",
+                }
+            )
+        )
+        pre_dir = tmp_path / f"pre_{tag}"
+        preprocess(str(ds_dir), str(pre_dir), source="test")
+        _write_fake_embeddings(pre_dir / "stats")
+        col_idx = json.loads((pre_dir / "stats" / "column_index.json").read_text())
+        sample = _sample_one(pre_dir, "stats", "train", 1, ctx_size=64)
+        return sample, col_idx
+
+    s1, cols1 = run_pre(5.0, "same", "base")
+    s2, cols2 = run_pre(1e6, "changed_after_freeze", "mutated")
+    assert "c of items" not in cols1
+    assert "c of items" not in cols2
+    np.testing.assert_array_equal(s1["number_values"], s2["number_values"])
+
+
+def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame({"pk": [0, 1], "x": [1.0, 2.0], "ts": [t0, t0]}).write_parquet(
+        ds_dir / "db" / "items.parquet"
+    )
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "legacy", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+    pl.DataFrame(
+        {
+            "iid": [0, 1],
+            "ts": [t0 + timedelta(days=1), t0 + timedelta(days=2)],
+            "y": [0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "legacy")
+    for sidecar in ("timestamps_us.bin", "label_times_us.bin", "node_seeds.bin"):
+        (pre_dir / "legacy" / sidecar).unlink(missing_ok=True)
+    sample = _sample_one(pre_dir, "legacy", "train", 1, ctx_size=32)
+    assert sample["f2p_nbr_idxs"].shape == (32, MAX_F2P_NBRS)
+    assert not sample["is_padding"][0]
+
+    for repo in ("stanford-star/rt-j", "stanford-star/rt-plurel"):
+        try:
+            net = RelationalTransformer.from_pretrained(
+                repo, device="cpu", compile=False
+            )
+        except (OSError, ValueError) as e:
+            pytest.skip(f"checkpoint {repo} unavailable offline: {e}")
+        assert net.d_model == 512
+        assert len(net.blocks) == 12
+        net = net.eval().to(torch.bfloat16)
+        tasks = get_tasks(str(pre_dir), [("legacy", "task")], ("train",))
+        ds = RustlerDataset(
+            tasks=tasks,
+            pre_dir=str(pre_dir),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+            local_ctx_size_list=[32],
+            bfs_width_list=[64],
+            num_walks=200,
+            walk_length=10,
+            prefer_latest_list=[False],
+            mask_prob_max=0.0,
+            embedder="all-MiniLM-L12-v2",
+            d_text=384,
+            shuffle_seed=0,
+            context_seed=0,
+            items_per_task=-1,
+            quiet=True,
+            ignore_data_errors=False,
+            mmap_populate=False,
+            legacy_boolean=False,
+            timeout_per_item=30.0,
+            vector_db_path=None,
+            db_cutoff=None,
+        )
+        info = json.loads((pre_dir / "legacy" / "table_info.json").read_text())
+        node_idx = info["task:Train"]["node_idx_offset"] + 1
+        batch_wide = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, 32))
+        batch_narrow = dict(batch_wide)
+        batch_narrow["f2p_nbr_idxs"] = batch_wide["f2p_nbr_idxs"][:, :, :5].clone()
+        with torch.inference_mode():
+            loss_wide, yhat_wide, _, _ = net(batch_wide, return_embeddings=False)
+            loss_narrow, yhat_narrow, _, _ = net(batch_narrow, return_embeddings=False)
+        assert torch.isfinite(loss_wide)
+        torch.testing.assert_close(loss_wide, loss_narrow, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            yhat_wide["number"], yhat_narrow["number"], atol=0.0, rtol=0.0
+        )

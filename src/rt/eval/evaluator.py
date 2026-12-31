@@ -38,6 +38,7 @@ class Evaluator:
         world_size,
         ddp,
         device,
+        db_cutoff_us=None,
     ):
         self.tasks = [t for t in tasks if "synthetic" not in t.db_name]
         self.eval_splits = sorted({t.split for t in self.tasks if t.split})
@@ -84,6 +85,7 @@ class Evaluator:
                 timeout_per_item=3600.0,
                 vector_db_path=vector_db_path,
                 db_cutoff=db_cutoff,
+                db_cutoff_us=db_cutoff_us,
             )
             total_items += rustler_dataset.num_items
             eval_dataset = EvalDataset(

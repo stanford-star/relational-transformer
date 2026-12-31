@@ -10,17 +10,19 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from rt.data.resolve import get_column_index, read_meta, resolve_pre_dir
-from rt.rustler import Sampler
-
-MAX_F2P_NBRS = 5
+from rt.rustler import MAX_F2P_NBRS, Sampler
 
 
-def _resolve_cutoff(db_cutoff, db_name: str, pre_dir: str) -> int | None:
+def _resolve_cutoff(
+    db_cutoff, db_cutoff_us: int | None, db_name: str, pre_dir: str
+) -> int | None:
+    if db_cutoff_us is not None:
+        return db_cutoff_us
     if db_cutoff is None:
         return None
     if isinstance(db_cutoff, int):
-        return db_cutoff
-    return _split_timestamps(db_name, pre_dir)[db_cutoff]
+        return db_cutoff * 1_000_000
+    return _split_timestamps(db_name, pre_dir)[db_cutoff] * 1_000_000
 
 
 def _epoch_utc(ts) -> int:
@@ -111,6 +113,7 @@ class RustlerDataset:
         timeout_per_item,
         vector_db_path: str | None,
         db_cutoff: str | int | None,
+        db_cutoff_us: int | None = None,
     ):
         pre_dir = resolve_pre_dir(pre_dir)
         if vector_db_path is not None:
@@ -168,7 +171,9 @@ class RustlerDataset:
                         pass
                 drop_column_indices.append(drop_indices)
 
-                cutoff_timestamps.append(_resolve_cutoff(db_cutoff, db_name, pre_dir))
+                cutoff_timestamps.append(
+                    _resolve_cutoff(db_cutoff, db_cutoff_us, db_name, pre_dir)
+                )
 
                 dataset_tuples.append((db_name, table_name, node_idx_offset, num_nodes))
             except Exception as e:
@@ -249,6 +254,7 @@ class TrainDataset(RustlerDataset, IterableDataset):
         vector_db_path: str | None,
         db_cutoff: str | int | None,
         start_step: int = 0,
+        db_cutoff_us: int | None = None,
     ):
         RustlerDataset.__init__(
             self,
@@ -275,6 +281,7 @@ class TrainDataset(RustlerDataset, IterableDataset):
             timeout_per_item=timeout_per_item,
             vector_db_path=vector_db_path,
             db_cutoff=db_cutoff,
+            db_cutoff_us=db_cutoff_us,
         )
         self.train_ctx_size_list = train_ctx_size_list
         self.seed = random.Random(seed).getrandbits(64)

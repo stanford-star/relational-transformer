@@ -184,6 +184,8 @@ def main(
     run_name: str | None,
     wandb_disabled: bool,
     out_root: str,
+    db_cutoff_us: int | None = None,
+    max_seconds: float | None = None,
 ) -> None:
     params = dict(locals())
 
@@ -462,6 +464,7 @@ def main(
         timeout_per_item=timeout_per_item,
         vector_db_path=vector_db_path,
         db_cutoff=db_cutoff,
+        db_cutoff_us=db_cutoff_us,
     )
     total_items = total_steps * total_bs
     stream_items = train_ds.num_items
@@ -559,6 +562,7 @@ def main(
                         context_seed=_member_seed(member),
                         vector_db_path=eval_vector_db_path,
                         db_cutoff=db_cutoff,
+                        db_cutoff_us=db_cutoff_us,
                         global_rank=rank,
                         local_rank=local_rank,
                         world_size=world_size,
@@ -809,6 +813,7 @@ def main(
     step = start_step
     step_t0 = time.perf_counter()
     last_resume_t = time.perf_counter()
+    deadline = None if max_seconds is None else time.perf_counter() + max_seconds
     evaled_at = resume_evaled_at if start_step > 0 else None
     is_cuda = device.startswith("cuda")
 
@@ -945,6 +950,17 @@ def main(
             step_t0 = time.perf_counter()
             if is_main:
                 log(resume_saved_at_step=step, every_mins=resume_save_mins)
+
+        if deadline is not None:
+            time_up = time.perf_counter() >= deadline
+            if ddp:
+                flag = torch.tensor([1 if (is_main and time_up) else 0], device=device)
+                dist.broadcast(flag, src=0)
+                time_up = bool(flag.item())
+            if time_up:
+                if is_main:
+                    log(time_limit_reached_at_step=step, max_seconds=max_seconds)
+                break
 
         if stop:
             if is_main:

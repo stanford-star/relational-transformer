@@ -30,6 +30,7 @@ fn preprocess(
 fn rustler(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<fly::Sampler>()?;
     m.add_function(wrap_pyfunction!(preprocess, m)?)?;
+    m.add("MAX_F2P_NBRS", fly::MAX_F2P_NBRS)?;
 
     Ok(())
 }

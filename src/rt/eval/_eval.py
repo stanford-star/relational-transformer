@@ -314,6 +314,7 @@ def build_evaluator(
     local_rank=0,
     world_size=1,
     ddp=False,
+    db_cutoff_us=None,
 ):
     return Evaluator(
         tasks=tasks,
@@ -337,6 +338,7 @@ def build_evaluator(
         context_seed=context_seed,
         vector_db_path=vector_db_path,
         db_cutoff=db_cutoff,
+        db_cutoff_us=db_cutoff_us,
         global_rank=global_rank,
         local_rank=local_rank,
         world_size=world_size,
