@@ -512,6 +512,14 @@ pub fn main(cli: Cli) {
                 .filter(|(tbl, _)| tbl == &task_name)
                 .map(|(_, c)| c.clone())
                 .collect();
+            if let Some(tcol) = tm.target_col.as_deref() {
+                assert!(
+                    !skip_cols.contains(tcol),
+                    "remove_columns for task {} must not drop target_col {}",
+                    task_name,
+                    tcol
+                );
+            }
             let mut splits: Vec<&str> = Vec::new();
             for (stem, table_type) in [
                 ("train", TableType::Train),
@@ -583,6 +591,25 @@ pub fn main(cli: Cli) {
         let pcol_name = spec.pcol_name;
         let fcol_name_to_ptable_name = spec.fcol_name_to_ptable_name;
         let tcol_name = spec.tcol_name;
+
+        if let Some(ltcol) = spec.label_time_col.as_deref() {
+            assert!(
+                df.column(ltcol).is_ok(),
+                "label_time_col {} is missing from {} ({:?})",
+                ltcol,
+                table_name,
+                table_type
+            );
+        }
+        if let Some(scol) = spec.seed_col.as_deref() {
+            assert!(
+                df.column(scol).is_ok(),
+                "seed_col {} is missing from {} ({:?})",
+                scol,
+                table_name,
+                table_type
+            );
+        }
 
         let df = ensure_emittable(
             df,
@@ -1124,7 +1151,9 @@ pub fn main(cli: Cli) {
     println!("writing out nodes...");
     let file = fs::File::create(format!("{}/nodes.rkyv", pre_path)).unwrap();
     let mut writer = BufWriter::new(file);
+    let mut max_f2p_nbrs: usize = 0;
     for node in node_vec {
+        max_f2p_nbrs = max_f2p_nbrs.max(node.f2p_nbr_idxs.len());
         let bytes = rkyv::to_bytes::<Error>(&node).unwrap();
         writer.write_all(&bytes).unwrap();
         offsets.push(writer.stream_position().unwrap() as i64);
@@ -1189,6 +1218,7 @@ pub fn main(cli: Cli) {
         "num_task_tables": num_task_tables,
         "num_nodes": num_rows_sum,
         "num_text_strings": num_text_strings,
+        "max_f2p_nbrs": max_f2p_nbrs,
         "tasks": tasks_meta,
         "files": {
             "nodes": "nodes.rkyv",

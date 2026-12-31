@@ -19,18 +19,29 @@ _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 def _resolve_cutoff(db_cutoff, db_name: str, pre_dir: str) -> int | None:
     if db_cutoff is None:
         return None
-    if isinstance(db_cutoff, int):
+    if isinstance(db_cutoff, int) and not isinstance(db_cutoff, bool):
         return db_cutoff * 1_000_000
-    if db_cutoff in ("val", "test"):
-        return _split_timestamps(db_name, pre_dir)[db_cutoff] * 1_000_000
-    dt = datetime.fromisoformat(db_cutoff)
-    dt = (
-        dt.replace(tzinfo=timezone.utc)
-        if dt.tzinfo is None
-        else dt.astimezone(timezone.utc)
+    if isinstance(db_cutoff, str):
+        if db_cutoff in ("val", "test"):
+            return _split_timestamps(db_name, pre_dir)[db_cutoff] * 1_000_000
+        try:
+            dt = datetime.fromisoformat(db_cutoff)
+        except ValueError as e:
+            raise ValueError(
+                f"invalid db_cutoff {db_cutoff!r}; expected None, 'val', 'test', "
+                "Unix seconds int, or ISO-8601 timestamp"
+            ) from e
+        dt = (
+            dt.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None
+            else dt.astimezone(timezone.utc)
+        )
+        delta = dt - _EPOCH_UTC
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    raise ValueError(
+        f"invalid db_cutoff {db_cutoff!r}; expected None, 'val', 'test', "
+        "Unix seconds int, or ISO-8601 timestamp"
     )
-    delta = dt - _EPOCH_UTC
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _epoch_utc(ts) -> int:
@@ -62,6 +73,10 @@ def _split_timestamps(db_name: str, pre_dir: str) -> dict[str, int]:
 def process_batch(tup, d_text, max_f2p_nbrs: int):
     out = dict(tup)
     seq_len = out.pop("seq_len")
+    actual_max_f2p_nbrs = out.pop("max_f2p_nbrs")
+    assert actual_max_f2p_nbrs == max_f2p_nbrs, (
+        f"batch max_f2p_nbrs={actual_max_f2p_nbrs} does not match expected {max_f2p_nbrs}"
+    )
 
     for k, v in out.items():
         if k in [

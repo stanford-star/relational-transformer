@@ -119,6 +119,7 @@ struct Vecs {
 
     batch_mask: Vec<bool>,
     seq_len: usize,
+    max_f2p_nbrs: usize,
 }
 
 struct Slices<'a> {
@@ -163,6 +164,7 @@ impl Vecs {
 
             batch_mask: vec![true; bs],
             seq_len,
+            max_f2p_nbrs,
         }
     }
 
@@ -297,6 +299,7 @@ impl Vecs {
                 .into_py_any(py)
                 .unwrap(),
             ("seq_len", self.seq_len).into_py_any(py).unwrap(),
+            ("max_f2p_nbrs", self.max_f2p_nbrs).into_py_any(py).unwrap(),
         ])
     }
 }
@@ -608,6 +611,11 @@ impl Sampler {
             dataset_tuples.len(),
             "cutoff_timestamps must have one entry per task"
         );
+        assert!(
+            max_f2p_nbrs >= 1,
+            "max_f2p_nbrs must be >= 1, got {}",
+            max_f2p_nbrs
+        );
 
         let mut db_to_tables: HashMap<String, Vec<String>> = HashMap::new();
         for (db_name, table_name, _, _) in dataset_tuples.iter() {
@@ -639,6 +647,7 @@ impl Sampler {
                     &mmap_opts,
                     embedder_ref,
                     vector_db_path_ref,
+                    max_f2p_nbrs,
                 )
             });
             let r = if ignore_data_errors {
@@ -851,8 +860,25 @@ impl Sampler {
         mmap_opts: &MmapOptions,
         embedder_ref: &str,
         vector_db_path: Option<&str>,
+        max_f2p_nbrs: usize,
     ) -> (String, Dataset) {
         let pre_path = format!("{}/{}", pre_dir, db_name);
+
+        let meta_path = format!("{}/meta.json", pre_path);
+        if let Ok(meta_file) = fs::File::open(&meta_path) {
+            let meta: serde_json::Value = serde_json::from_reader(BufReader::new(meta_file))
+                .unwrap_or_else(|e| panic!("failed to parse {meta_path}: {e}"));
+            if let Some(required) = meta.get("max_f2p_nbrs").and_then(|v| v.as_u64()) {
+                let required = required as usize;
+                assert!(
+                    max_f2p_nbrs >= required,
+                    "db {} has up to {} f2p neighbors per node, exceeding max_f2p_nbrs={}",
+                    db_name,
+                    required,
+                    max_f2p_nbrs,
+                );
+            }
+        }
 
         let nodes_path = format!("{}/nodes.rkyv", pre_path);
         let file = fs::File::open(&nodes_path).unwrap();
@@ -869,6 +895,7 @@ impl Sampler {
         let archived = rkyv::access::<ArchivedOffsets, Error>(&bytes).unwrap();
         let offsets = rkyv::deserialize::<Offsets, Error>(archived).unwrap();
         let offsets = offsets.offsets;
+        let num_nodes = offsets.len().saturating_sub(1);
 
         let p2f_adj_path = format!("{}/p2f_adj.rkyv", pre_path);
         let p2f_adj_file = fs::File::open(&p2f_adj_path).unwrap();
@@ -879,11 +906,23 @@ impl Sampler {
         let table_info: HashMap<String, TableInfo> =
             serde_json::from_reader(BufReader::new(table_info_file)).unwrap();
 
+        let expected_sidecar_bytes = num_nodes * std::mem::size_of::<i64>();
         let map_opt = |filename: &str| -> Option<Mmap> {
             let p = format!("{}/{}", pre_path, filename);
-            fs::File::open(&p)
-                .ok()
-                .map(|f| unsafe { mmap_opts.map(&f).unwrap() })
+            fs::File::open(&p).ok().map(|f| {
+                let m = unsafe { mmap_opts.map(&f).unwrap() };
+                assert_eq!(
+                    m.len(),
+                    expected_sidecar_bytes,
+                    "sidecar {}/{} has {} bytes, expected {} for {} nodes",
+                    db_name,
+                    filename,
+                    m.len(),
+                    expected_sidecar_bytes,
+                    num_nodes,
+                );
+                m
+            })
         };
         let timestamps_us_mmap = map_opt("timestamps_us.bin");
         let label_times_us_mmap = map_opt("label_times_us.bin");

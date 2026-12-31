@@ -12,6 +12,7 @@ import yaml
 from rt.rustler import preprocess
 
 from rt.data import RustlerDataset, get_tasks
+from rt.data.datasets import _resolve_cutoff, process_batch
 from rt.model import RelationalTransformer
 
 
@@ -163,8 +164,13 @@ def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
     preprocess(str(ds_dir), str(pre_dir), source="test")
     _write_fake_embeddings(pre_dir / "wide")
 
+    meta_path = pre_dir / "wide" / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    assert meta["max_f2p_nbrs"] == 7
+
     with pytest.raises(
-        BaseException, match="7 f2p neighbors, exceeding max_f2p_nbrs=5"
+        BaseException,
+        match="db wide has up to 7 f2p neighbors per node, exceeding max_f2p_nbrs=5",
     ):
         _sample_one(pre_dir, "wide", "test", 0, ctx_size=128)
 
@@ -180,6 +186,13 @@ def test_max_f2p_nbrs_handles_seven_db_fkeys_and_four_task_fkeys(
     assert "lt of task" not in col_index
     assert "seed of task" not in col_index
     assert "cutoff of task" in col_index
+
+    meta.pop("max_f2p_nbrs")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    with pytest.raises(
+        BaseException, match="7 f2p neighbors, exceeding max_f2p_nbrs=5"
+    ):
+        _sample_one(pre_dir, "wide", "test", 0, ctx_size=128)
 
 
 def test_microsecond_db_and_label_time_and_fresh_context_unquotable_test(
@@ -727,3 +740,116 @@ def test_example_jobs_match_core_signatures(monkeypatch: pytest.MonkeyPatch) -> 
             out_root="o",
         ),
     )
+
+
+def test_fail_loud_invariants(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame({"pk": [0, 1], "x": [1.0, 2.0], "ts": [t0, t0]}).write_parquet(
+        ds_dir / "db" / "items.parquet"
+    )
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "inv", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+    train_df = pl.DataFrame(
+        {
+            "iid": [0, 1],
+            "ts": [t0 + timedelta(days=1), t0 + timedelta(days=2)],
+            "lt": [t0 + timedelta(days=2), t0 + timedelta(days=3)],
+            "seed": pl.Series([1, 2], dtype=pl.UInt64),
+            "y": [0.0, 1.0],
+        }
+    )
+    train_df.write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    base_task_manifest = {
+        "name": "task",
+        "kind": "forecast",
+        "task_type": "binary_classification",
+        "entity_table": "items",
+        "entity_col": "iid",
+        "target_col": "y",
+        "time_col": "ts",
+        "label_time_col": "lt",
+        "seed_col": "seed",
+    }
+
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump({**base_task_manifest, "remove_columns": [["task", "y"]]})
+    )
+    with pytest.raises(BaseException, match="must not drop target_col y"):
+        preprocess(str(ds_dir), str(tmp_path / "pre_drop_target"), source="test")
+
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump({**base_task_manifest, "label_time_col": "missing_lt"})
+    )
+    with pytest.raises(BaseException, match="label_time_col missing_lt is missing"):
+        preprocess(str(ds_dir), str(tmp_path / "pre_missing_lt"), source="test")
+
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump({**base_task_manifest, "seed_col": "missing_seed"})
+    )
+    with pytest.raises(BaseException, match="seed_col missing_seed is missing"):
+        preprocess(str(ds_dir), str(tmp_path / "pre_missing_seed"), source="test")
+
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(base_task_manifest)
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "inv")
+
+    with pytest.raises(BaseException, match="max_f2p_nbrs must be >= 1"):
+        _sample_one(pre_dir, "inv", "train", 0, ctx_size=32, max_f2p_nbrs=0)
+
+    for bad_cutoff in ("not-a-timestamp", True, 1.5):
+        with pytest.raises(ValueError, match="invalid db_cutoff"):
+            _resolve_cutoff(bad_cutoff, "inv", str(pre_dir))
+
+    tasks = get_tasks(str(pre_dir), [("inv", "task")], ("train",))
+    ds = RustlerDataset(
+        tasks=tasks,
+        pre_dir=str(pre_dir),
+        global_rank=0,
+        local_rank=0,
+        world_size=1,
+        local_ctx_size_list=[32],
+        bfs_width_list=[64],
+        num_walks=200,
+        walk_length=10,
+        prefer_latest_list=[False],
+        mask_prob_max=0.0,
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        shuffle_seed=0,
+        context_seed=0,
+        items_per_task=-1,
+        quiet=True,
+        ignore_data_errors=False,
+        mmap_populate=False,
+        legacy_boolean=False,
+        timeout_per_item=30.0,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=5,
+    )
+    info = json.loads((pre_dir / "inv" / "table_info.json").read_text())
+    node_idx = info["task:Train"]["node_idx_offset"]
+    raw_batch = ds.sampler.batch_for_nodes_py([node_idx], 0, 32)
+    with pytest.raises(
+        AssertionError, match="batch max_f2p_nbrs=5 does not match expected 7"
+    ):
+        process_batch(raw_batch, 384, 7)
+
+    for sidecar in ("timestamps_us.bin", "label_times_us.bin", "node_seeds.bin"):
+        p = pre_dir / "inv" / sidecar
+        orig = p.read_bytes()
+        p.write_bytes(orig[:-1])
+        try:
+            with pytest.raises(BaseException, match=f"sidecar inv/{sidecar} has"):
+                _sample_one(pre_dir, "inv", "train", 0, ctx_size=32, max_f2p_nbrs=5)
+        finally:
+            p.write_bytes(orig)
