@@ -984,7 +984,7 @@ def main(
         )
         if not (time_up and has_best):
             run_eval(step)
-        evaled_at = step
+            evaled_at = step
         checkpoint(step)
         publish_best()
         prune_ckpts(step)

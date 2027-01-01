@@ -198,8 +198,8 @@ fn parse_stats_cutoff(s: &str) -> i64 {
 fn is_anyvalue_missing(val: Option<AnyValue<'_>>) -> bool {
     match val {
         None | Some(AnyValue::Null) => true,
-        Some(AnyValue::Float32(v)) => v.is_nan(),
-        Some(AnyValue::Float64(v)) => v.is_nan(),
+        Some(AnyValue::Float32(v)) => !v.is_finite(),
+        Some(AnyValue::Float64(v)) => !v.is_finite(),
         _ => false,
     }
 }
