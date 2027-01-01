@@ -69,6 +69,10 @@ class Evaluator:
 
         max_eval_ctx_size = max(self.ctx_size_list)
         self._max_ctx_size = max_eval_ctx_size
+        assert 1 <= local_ctx_size <= self._max_ctx_size, (
+            f"local_ctx_size={local_ctx_size} must be in [1, {self._max_ctx_size}]"
+        )
+        assert bfs_width >= 1, f"bfs_width must be >= 1, got {bfs_width}"
         self._context_config = (local_ctx_size, bfs_width, prefer_latest, context_seed)
 
         self.eval_loaders = {}

@@ -1737,6 +1737,10 @@ def test_reusable_evaluator_and_weak_dataset_cache_bit_exact_parity(
                     )
 
         with pytest.raises(AssertionError, match="local_ctx_size=128"):
+            build_evaluator(tasks, str(pre_dir), **{**common, "local_ctx_size": 128})
+        with pytest.raises(AssertionError, match="bfs_width must be >= 1"):
+            build_evaluator(tasks, str(pre_dir), **{**common, "bfs_width": 0})
+        with pytest.raises(AssertionError, match="local_ctx_size=128"):
             shared_ev.set_context(
                 local_ctx_size=128,
                 bfs_width=16,

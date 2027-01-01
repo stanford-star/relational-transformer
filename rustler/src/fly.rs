@@ -70,6 +70,7 @@ struct DatasetCacheKey {
     embedder: String,
     vector_db_path: Option<PathBuf>,
     vector_db_tables: Vec<String>,
+    vector_db_stamps: Vec<(Option<FileStamp>, Option<FileStamp>)>,
     meta_bytes: Option<Vec<u8>>,
     file_stamps: [Option<FileStamp>; 8],
 }
@@ -1003,6 +1004,21 @@ impl Sampler {
         } else {
             Vec::new()
         };
+        let vector_db_stamps: Vec<(Option<FileStamp>, Option<FileStamp>)> =
+            if let Some(root) = vector_db_path {
+                let db_dir = PathBuf::from(root).join(db_name);
+                vdb_tables
+                    .iter()
+                    .map(|table| {
+                        (
+                            file_stamp(&db_dir.join(format!("{table}.index"))),
+                            file_stamp(&db_dir.join(format!("{table}_vectors.bin"))),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let meta_path = format!("{}/meta.json", pre_path);
         let meta_bytes = fs::read(&meta_path).ok();
         let text_name = format!("text_emb_{}.bin", embedder_ref);
@@ -1021,6 +1037,7 @@ impl Sampler {
             embedder: embedder_ref.to_string(),
             vector_db_path: canon_vdb,
             vector_db_tables: std::mem::take(&mut vdb_tables),
+            vector_db_stamps,
             meta_bytes: meta_bytes.clone(),
             file_stamps,
         };

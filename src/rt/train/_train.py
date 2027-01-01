@@ -836,32 +836,35 @@ def main(
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
         return stats[0].item() / world_size, stats[1].item() > 0
 
-    it = iter(loader)
-    if device.startswith("cuda"):
-        torch.cuda.synchronize()
-        mem_resident = torch.cuda.memory_allocated() - mem_params
-        torch.cuda.reset_peak_memory_stats()
-
-    step = start_step
-    step_t0 = time.perf_counter()
-    last_resume_t = time.perf_counter()
-    deadline = None if max_seconds is None else time.perf_counter() + max_seconds
-    time_up = False
-    evaled_at = resume_evaled_at if start_step > 0 else None
-    is_cuda = device.startswith("cuda")
-
-    if evaluator is not None:
-        evaluator.mem_guard([n for n in (raw_net, swa_net) if n is not None])
-        if is_main:
-            if is_cuda:
-                torch.cuda.synchronize()
-            log(
-                mem_guard_passed=step,
-                ctx=max(eval_ctx_size_list),
-                peak=fmt_bytes(torch.cuda.max_memory_allocated()) if is_cuda else "-",
-            )
-    measure_mem = is_cuda
+    it = None
     try:
+        it = iter(loader)
+        if device.startswith("cuda"):
+            torch.cuda.synchronize()
+            mem_resident = torch.cuda.memory_allocated() - mem_params
+            torch.cuda.reset_peak_memory_stats()
+
+        step = start_step
+        step_t0 = time.perf_counter()
+        last_resume_t = time.perf_counter()
+        deadline = None if max_seconds is None else time.perf_counter() + max_seconds
+        time_up = False
+        evaled_at = resume_evaled_at if start_step > 0 else None
+        is_cuda = device.startswith("cuda")
+
+        if evaluator is not None:
+            evaluator.mem_guard([n for n in (raw_net, swa_net) if n is not None])
+            if is_main:
+                if is_cuda:
+                    torch.cuda.synchronize()
+                log(
+                    mem_guard_passed=step,
+                    ctx=max(eval_ctx_size_list),
+                    peak=(
+                        fmt_bytes(torch.cuda.max_memory_allocated()) if is_cuda else "-"
+                    ),
+                )
+        measure_mem = is_cuda
         while step < total_steps:
             if eval_freq and step % eval_freq == 0 and step != evaled_at:
                 stop_early = run_eval(step)
@@ -1029,3 +1032,9 @@ def main(
     finally:
         if evaluator is not None:
             evaluator.close()
+        loader_it = getattr(loader, "_iterator", None)
+        for worker_it in {x for x in (it, loader_it) if x is not None}:
+            if hasattr(worker_it, "_shutdown_workers"):
+                worker_it._shutdown_workers()
+        if hasattr(loader, "_iterator"):
+            loader._iterator = None
