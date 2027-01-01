@@ -428,9 +428,24 @@ class EvalDataset(Dataset):
             / (self.eval_bs * self.rustler_dataset.world_size)
         )
 
-    def __getitem__(self, i):
+    def __getitem__(self, item):
+        if isinstance(item, tuple):
+            i, local_ctx_size, bfs_width, prefer_latest, context_seed = item
+            return self.rustler_dataset._process_batch(
+                self.rustler_dataset.sampler.batch_with_config_py(
+                    i,
+                    self.eval_bs,
+                    self.eval_ctx_size,
+                    local_ctx_size,
+                    bfs_width,
+                    prefer_latest,
+                    context_seed,
+                )
+            )
         return self.rustler_dataset._process_batch(
-            self.rustler_dataset.sampler.batch_py(i, self.eval_bs, self.eval_ctx_size)
+            self.rustler_dataset.sampler.batch_py(
+                item, self.eval_bs, self.eval_ctx_size
+            )
         )
 
 

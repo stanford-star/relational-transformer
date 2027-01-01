@@ -61,8 +61,8 @@ def main(
         curve = json.loads(str(st["curve"]))
         print(f"resumed at seed {start}", flush=True)
 
-    for seed in range(start, n_seeds):
-        ev = build_evaluator(
+    if start < n_seeds:
+        with build_evaluator(
             [task],
             pre_dir,
             embedder=config["embedder"],
@@ -78,39 +78,49 @@ def main(
             items_per_task=items_per_task,
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,
-            context_seed=member_context_seed(context_seed, seed),
+            context_seed=member_context_seed(context_seed, start),
             shuffle_seed=shuffle_seed,
             mmap_populate=mmap_populate,
             vector_db_path=None,
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=False,
-        )
-        ((_t, _ctx, labels, preds_by_prefix, _nl, node_idxs),) = list(
-            ev.evaluate_raw([(model, "")], [ctx_size], with_node_idxs=True)
-        )
-        p = preds_by_prefix[""].astype(np.float64)
-        if sum_preds is None:
-            sum_preds, labels0, nodes0 = np.zeros_like(p), labels, node_idxs
-        assert np.array_equal(nodes0, node_idxs) and np.array_equal(labels0, labels)
-        sum_preds += p
-        k = seed + 1
-        mname, mval = metric_for(task.task_type, labels0, sum_preds / k)
-        curve[str(k)] = mval
-        print(f"{db}/{table} [{variant}] ens={k}: {mname}={mval:.4f}", flush=True)
+        ) as ev:
+            for seed in range(start, n_seeds):
+                ev.set_context(
+                    local_ctx_size=local_ctx_size,
+                    bfs_width=bfs_width,
+                    prefer_latest=prefer_latest,
+                    context_seed=member_context_seed(context_seed, seed),
+                )
+                ((_t, _ctx, labels, preds_by_prefix, _nl, node_idxs),) = list(
+                    ev.evaluate_raw([(model, "")], [ctx_size], with_node_idxs=True)
+                )
+                p = preds_by_prefix[""].astype(np.float64)
+                if sum_preds is None:
+                    sum_preds, labels0, nodes0 = np.zeros_like(p), labels, node_idxs
+                assert np.array_equal(nodes0, node_idxs) and np.array_equal(
+                    labels0, labels
+                )
+                sum_preds += p
+                k = seed + 1
+                mname, mval = metric_for(task.task_type, labels0, sum_preds / k)
+                curve[str(k)] = mval
+                print(
+                    f"{db}/{table} [{variant}] ens={k}: {mname}={mval:.4f}", flush=True
+                )
 
-        out.mkdir(parents=True, exist_ok=True)
-        tmp = out / f".tmp.{os.getpid()}.{uuid.uuid4().hex}.npz"
-        np.savez(
-            tmp,
-            sum_preds=sum_preds,
-            labels=labels0,
-            node_idxs=nodes0,
-            seeds=k,
-            curve=json.dumps(curve),
-        )
-        os.replace(tmp, state_path)
-        del ev
+                out.mkdir(parents=True, exist_ok=True)
+                tmp = out / f".tmp.{os.getpid()}.{uuid.uuid4().hex}.npz"
+                np.savez(
+                    tmp,
+                    sum_preds=sum_preds,
+                    labels=labels0,
+                    node_idxs=nodes0,
+                    seeds=k,
+                    curve=json.dumps(curve),
+                )
+                os.replace(tmp, state_path)
 
     final = {
         "variant": variant,

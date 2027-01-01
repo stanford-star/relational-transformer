@@ -24,15 +24,67 @@ use rkyv::rancor::Error;
 use rkyv::vec::ArchivedVec;
 use std::alloc;
 use std::collections::{HashMap, HashSet};
-
 use std::fs;
 use std::io::{BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::str;
-#[cfg(feature = "vecdb")]
-use std::sync::Mutex;
-use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+#[cfg(not(unix))]
+type FileStamp = (u64, u128);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        Some((
+            md.dev(),
+            md.ino(),
+            md.len(),
+            md.mtime(),
+            md.mtime_nsec(),
+            md.ctime(),
+            md.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some((md.len(), mtime))
+    }
+}
+
+#[derive(Hash, Eq, PartialEq, Clone)]
+struct DatasetCacheKey {
+    pre_path: PathBuf,
+    embedder: String,
+    vector_db_path: Option<PathBuf>,
+    vector_db_tables: Vec<String>,
+    meta_bytes: Option<Vec<u8>>,
+    file_stamps: [Option<FileStamp>; 8],
+}
+
+fn dataset_cache() -> &'static Mutex<HashMap<DatasetCacheKey, Weak<Dataset>>> {
+    static CACHE: OnceLock<Mutex<HashMap<DatasetCacheKey, Weak<Dataset>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SampleConfig<'a> {
+    local_ctx_size_list: &'a [usize],
+    bfs_width_list: &'a [usize],
+    prefer_latest_list: &'a [bool],
+    context_seed: u64,
+}
 
 unsafe fn alloc_zeroed_vec<T>(len: usize) -> Vec<T> {
     if len == 0 {
@@ -329,12 +381,26 @@ struct Dataset {
     node_seeds_mmap: Option<Mmap>,
     label_time_tables: HashSet<String>,
     explicit_lt_table_name_idxs: Vec<i32>,
+    meta_max_f2p_nbrs: Option<usize>,
+    mmap_populated: bool,
 
     #[cfg(feature = "vecdb")]
     vector_db: Option<HashMap<String, VectorDbEntry>>,
 }
 
 impl Dataset {
+    fn assert_max_f2p_nbrs(&self, db_name: &str, max_f2p_nbrs: usize) {
+        if let Some(required) = self.meta_max_f2p_nbrs {
+            assert!(
+                max_f2p_nbrs >= required,
+                "db {} has up to {} f2p neighbors per node, exceeding max_f2p_nbrs={}",
+                db_name,
+                required,
+                max_f2p_nbrs,
+            );
+        }
+    }
+
     fn has_label_times(&self) -> bool {
         self.label_times_us_mmap.is_some()
     }
@@ -391,7 +457,7 @@ pub struct Sampler {
     global_rank: usize,
     local_rank: usize,
     world_size: usize,
-    datasets: HashMap<String, Dataset>,
+    datasets: HashMap<String, Arc<Dataset>>,
     items: Vec<Item>,
     local_ctx_size_list: Vec<usize>,
     bfs_width_list: Vec<usize>,
@@ -511,14 +577,51 @@ impl Sampler {
         ctx_size: usize,
     ) -> PyResult<Vec<PyObject>> {
         let vecs = match batch_idx {
-            Some(idx) => self.batch(Some(idx), 0, bs, ctx_size),
+            Some(idx) => {
+                let cfg = self.default_config();
+                py.allow_threads(|| self.batch(Some(idx), 0, bs, ctx_size, &cfg))
+            }
             None => {
                 let step = self.step;
-                let r = self.batch(None, step, bs, ctx_size);
+                let cfg = self.default_config();
+                let r = py.allow_threads(|| self.batch(None, step, bs, ctx_size, &cfg));
                 self.step += self.stride;
                 r
             }
         };
+        vecs.into_pyobject(py)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_with_config_py(
+        &self,
+        py: Python<'_>,
+        batch_idx: usize,
+        bs: usize,
+        ctx_size: usize,
+        local_ctx_size: usize,
+        bfs_width: usize,
+        prefer_latest: bool,
+        context_seed: u64,
+    ) -> PyResult<Vec<PyObject>> {
+        assert!(
+            local_ctx_size >= 1 && local_ctx_size <= ctx_size,
+            "local_ctx_size={} must be in [1, {}]",
+            local_ctx_size,
+            ctx_size
+        );
+        assert!(bfs_width >= 1, "bfs_width must be >= 1, got {}", bfs_width);
+        let hashed_seed: u64 = StdRng::seed_from_u64(context_seed).random();
+        let lcs = [local_ctx_size];
+        let bw = [bfs_width];
+        let pl = [prefer_latest];
+        let cfg = SampleConfig {
+            local_ctx_size_list: &lcs,
+            bfs_width_list: &bw,
+            prefer_latest_list: &pl,
+            context_seed: hashed_seed,
+        };
+        let vecs = py.allow_threads(|| self.batch(Some(batch_idx), 0, bs, ctx_size, &cfg));
         vecs.into_pyobject(py)
     }
 
@@ -532,6 +635,7 @@ impl Sampler {
         let bs = node_idxs.len();
         let table_name = &self.dataset_tuples[dataset_idx].1;
         let mut vecs = Vecs::new(bs, ctx_size, self.d_text, self.max_f2p_nbrs);
+        let cfg = self.default_config();
 
         py.allow_threads(|| {
             let timeout = Duration::from_secs_f64(self.timeout_per_item);
@@ -552,13 +656,14 @@ impl Sampler {
                         ctx_size,
                         deadline,
                         self.allow_missing_targets,
+                        &cfg,
                     )
                     .unwrap_or_else(|e| {
-                            panic!(
-                                "batch_for_nodes_py failed for node {}: {e:?}",
-                                item.node_idx
-                            )
-                        });
+                        panic!(
+                            "batch_for_nodes_py failed for node {}: {e:?}",
+                            item.node_idx
+                        )
+                    });
                 });
         });
 
@@ -666,6 +771,7 @@ impl Sampler {
                     table_names,
                     &pre_dir,
                     &mmap_opts,
+                    mmap_populate,
                     embedder_ref,
                     vector_db_path_ref,
                     max_f2p_nbrs,
@@ -686,7 +792,7 @@ impl Sampler {
             }
             r
         };
-        let datasets: HashMap<String, Dataset> = if db_to_tables.len() > 1 {
+        let datasets: HashMap<String, Arc<Dataset>> = if db_to_tables.len() > 1 {
             db_to_tables
                 .par_iter()
                 .filter_map(|(db_name, table_names)| try_load(db_name, table_names))
@@ -861,6 +967,15 @@ impl Sampler {
         sampler
     }
 
+    fn default_config(&self) -> SampleConfig<'_> {
+        SampleConfig {
+            local_ctx_size_list: &self.local_ctx_size_list,
+            bfs_width_list: &self.bfs_width_list,
+            prefer_latest_list: &self.prefer_latest_list,
+            context_seed: self.context_seed,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "vecdb"), allow(unused_variables))]
     fn load_dataset(
@@ -868,23 +983,68 @@ impl Sampler {
         table_names: &[String],
         pre_dir: &str,
         mmap_opts: &MmapOptions,
+        mmap_populate: bool,
         embedder_ref: &str,
         vector_db_path: Option<&str>,
         max_f2p_nbrs: usize,
-    ) -> (String, Dataset) {
+    ) -> (String, Arc<Dataset>) {
         let pre_path = format!("{}/{}", pre_dir, db_name);
-
+        let pre_path_buf = PathBuf::from(&pre_path);
+        let canon_pre_path = fs::canonicalize(&pre_path_buf).unwrap_or(pre_path_buf.clone());
+        let canon_vdb = vector_db_path.map(|p| {
+            let pb = PathBuf::from(p);
+            fs::canonicalize(&pb).unwrap_or(pb)
+        });
+        let mut vdb_tables: Vec<String> = if vector_db_path.is_some() {
+            let mut t = table_names.to_vec();
+            t.sort();
+            t.dedup();
+            t
+        } else {
+            Vec::new()
+        };
         let meta_path = format!("{}/meta.json", pre_path);
-        let meta_json: Option<serde_json::Value> = fs::File::open(&meta_path).ok().map(|f| {
-            serde_json::from_reader(BufReader::new(f))
+        let meta_bytes = fs::read(&meta_path).ok();
+        let text_name = format!("text_emb_{}.bin", embedder_ref);
+        let file_stamps = [
+            file_stamp(&pre_path_buf.join("nodes.rkyv")),
+            file_stamp(&pre_path_buf.join("offsets.rkyv")),
+            file_stamp(&pre_path_buf.join("p2f_adj.rkyv")),
+            file_stamp(&pre_path_buf.join("table_info.json")),
+            file_stamp(&pre_path_buf.join(&text_name)),
+            file_stamp(&pre_path_buf.join("timestamps_us.bin")),
+            file_stamp(&pre_path_buf.join("label_times_us.bin")),
+            file_stamp(&pre_path_buf.join("node_seeds.bin")),
+        ];
+        let cache_key = DatasetCacheKey {
+            pre_path: canon_pre_path,
+            embedder: embedder_ref.to_string(),
+            vector_db_path: canon_vdb,
+            vector_db_tables: std::mem::take(&mut vdb_tables),
+            meta_bytes: meta_bytes.clone(),
+            file_stamps,
+        };
+        {
+            let guard = dataset_cache().lock().unwrap();
+            if let Some(ds) = guard.get(&cache_key).and_then(Weak::upgrade)
+                && (!mmap_populate || ds.mmap_populated)
+            {
+                drop(guard);
+                ds.assert_max_f2p_nbrs(db_name, max_f2p_nbrs);
+                return (db_name.to_owned(), ds);
+            }
+        }
+
+        let meta_json: Option<serde_json::Value> = meta_bytes.as_deref().map(|bytes| {
+            serde_json::from_slice(bytes)
                 .unwrap_or_else(|e| panic!("failed to parse {meta_path}: {e}"))
         });
-        if let Some(required) = meta_json
+        let meta_max_f2p_nbrs = meta_json
             .as_ref()
             .and_then(|m| m.get("max_f2p_nbrs"))
             .and_then(|v| v.as_u64())
-        {
-            let required = required as usize;
+            .map(|v| v as usize);
+        if let Some(required) = meta_max_f2p_nbrs {
             assert!(
                 max_f2p_nbrs >= required,
                 "db {} has up to {} f2p neighbors per node, exceeding max_f2p_nbrs={}",
@@ -1033,23 +1193,31 @@ impl Sampler {
             entries
         });
 
-        (
-            db_name.to_owned(),
-            Dataset {
-                mmap,
-                text_mmap,
-                p2f_adj_mmap,
-                offsets,
-                table_info,
-                timestamps_us_mmap,
-                label_times_us_mmap,
-                node_seeds_mmap,
-                label_time_tables,
-                explicit_lt_table_name_idxs,
-                #[cfg(feature = "vecdb")]
-                vector_db,
-            },
-        )
+        let ds = Arc::new(Dataset {
+            mmap,
+            text_mmap,
+            p2f_adj_mmap,
+            offsets,
+            table_info,
+            timestamps_us_mmap,
+            label_times_us_mmap,
+            node_seeds_mmap,
+            label_time_tables,
+            explicit_lt_table_name_idxs,
+            meta_max_f2p_nbrs,
+            mmap_populated: mmap_populate,
+            #[cfg(feature = "vecdb")]
+            vector_db,
+        });
+        let mut guard = dataset_cache().lock().unwrap();
+        guard.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = guard.get(&cache_key).and_then(Weak::upgrade)
+            && (!mmap_populate || existing.mmap_populated)
+        {
+            return (db_name.to_owned(), existing);
+        }
+        guard.insert(cache_key, Arc::downgrade(&ds));
+        (db_name.to_owned(), ds)
     }
 
     fn create_items(&mut self) {
@@ -1095,7 +1263,14 @@ impl Sampler {
         self.items.len().div_ceil(bs * self.world_size)
     }
 
-    fn batch(&self, batch_idx: Option<usize>, step: u64, bs: usize, ctx_size: usize) -> Vecs {
+    fn batch(
+        &self,
+        batch_idx: Option<usize>,
+        step: u64,
+        bs: usize,
+        ctx_size: usize,
+        cfg: &SampleConfig<'_>,
+    ) -> Vecs {
         match batch_idx {
             Some(idx) => {
                 let offset = self.global_rank * bs + idx * bs * self.world_size;
@@ -1112,24 +1287,21 @@ impl Sampler {
                     .map(|(i, mut slices)| {
                         let j = offset + i;
                         if j >= self.items.len() {
-
-
                             return false;
                         }
                         let item = &self.items[j];
                         let deadline = Instant::now() + timeout;
-                        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                            || {
-                                self.seq_build(
-                                    item,
-                                    &mut slices,
-                                    0,
-                                    ctx_size,
-                                    deadline,
-                                    self.allow_missing_targets,
-                                )
-                            },
-                        ));
+                        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.seq_build(
+                                item,
+                                &mut slices,
+                                0,
+                                ctx_size,
+                                deadline,
+                                self.allow_missing_targets,
+                                cfg,
+                            )
+                        }));
                         let reason = match caught {
                             Ok(Ok(())) => return false,
                             Ok(Err(e)) => format!("{e:?}"),
@@ -1155,7 +1327,7 @@ impl Sampler {
             }
             None => {
                 let mut rng = StdRng::seed_from_u64(
-                    (self.context_seed + step).wrapping_add(0xE0E0_E0E0_E0E0_E0E0),
+                    (cfg.context_seed + step).wrapping_add(0xE0E0_E0E0_E0E0_E0E0),
                 );
 
                 let mut vecs = Vecs::new(bs, ctx_size, self.d_text, self.max_f2p_nbrs);
@@ -1172,7 +1344,7 @@ impl Sampler {
                     .for_each(|(i, slices)| {
                         let j = self.global_rank * bs + i;
                         let item = &self.items[global_indices[j]];
-                        self.seq(item, global_indices[j], slices, step, ctx_size);
+                        self.seq(item, global_indices[j], slices, step, ctx_size, cfg);
                     });
                 vecs
             }
@@ -1189,14 +1361,30 @@ impl Sampler {
         )
     }
 
-    fn seq(&self, item: &Item, item_idx: usize, mut slices: Slices, step: u64, ctx_len: usize) {
+    fn seq(
+        &self,
+        item: &Item,
+        item_idx: usize,
+        mut slices: Slices,
+        step: u64,
+        ctx_len: usize,
+        cfg: &SampleConfig<'_>,
+    ) {
         let mut current_item = item;
         let mut retry_seed = item_idx as u64;
         let timeout = Duration::from_secs_f64(self.timeout_per_item);
         loop {
             let deadline = Instant::now() + timeout;
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.seq_build(current_item, &mut slices, step, ctx_len, deadline, false)
+                self.seq_build(
+                    current_item,
+                    &mut slices,
+                    step,
+                    ctx_len,
+                    deadline,
+                    false,
+                    cfg,
+                )
             }));
             match caught {
                 Ok(Ok(())) => break,
@@ -1225,6 +1413,7 @@ impl Sampler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seq_build(
         &self,
         item: &Item,
@@ -1233,6 +1422,7 @@ impl Sampler {
         ctx_len: usize,
         deadline: Instant,
         allow_missing_target: bool,
+        cfg: &SampleConfig<'_>,
     ) -> Result<(), BuildError> {
         check_deadline(deadline);
         let db_name = &self.dataset_tuples[item.dataset_idx as usize].0;
@@ -1275,7 +1465,7 @@ impl Sampler {
             }
         };
 
-        let step_seed: u64 = StdRng::seed_from_u64(self.context_seed + step).random();
+        let step_seed: u64 = StdRng::seed_from_u64(cfg.context_seed + step).random();
         let item_seed: u64 = dataset
             .node_seed(target_node_idx)
             .unwrap_or(target_node_idx as u64);
@@ -1283,7 +1473,7 @@ impl Sampler {
         let mut seq_rng = StdRng::seed_from_u64(step_seed.wrapping_add(item_seed));
         let mask_prob = seq_rng.random::<f64>() * self.mask_prob_max;
 
-        let valid_local_ctx_size_list: Vec<usize> = self
+        let valid_local_ctx_size_list: Vec<usize> = cfg
             .local_ctx_size_list
             .iter()
             .copied()
@@ -1292,19 +1482,20 @@ impl Sampler {
         assert!(
             !valid_local_ctx_size_list.is_empty(),
             "No local_ctx_size in {:?} is <= ctx_len={}",
-            self.local_ctx_size_list,
+            cfg.local_ctx_size_list,
             ctx_len
         );
         let local_ctx_size =
             valid_local_ctx_size_list[seq_rng.random_range(0..valid_local_ctx_size_list.len())];
-        let bfs_width = self.bfs_width_list[seq_rng.random_range(0..self.bfs_width_list.len())];
+        let bfs_width = cfg.bfs_width_list[seq_rng.random_range(0..cfg.bfs_width_list.len())];
         let prefer_latest =
-            self.prefer_latest_list[seq_rng.random_range(0..self.prefer_latest_list.len())];
+            cfg.prefer_latest_list[seq_rng.random_range(0..cfg.prefer_latest_list.len())];
 
         #[cfg(feature = "vecdb")]
         let use_vector_db = self.vector_db_path.is_some();
         #[cfg(not(feature = "vecdb"))]
         let use_vector_db = false;
+        let mut p2f_count_cache: HashMap<i32, usize> = HashMap::new();
         let visit_counts = if !use_vector_db && self.num_walks > 0 {
             self.compute_visit_counts(
                 dataset,
@@ -1316,6 +1507,7 @@ impl Sampler {
                 step_seed,
                 cutoff,
                 deadline,
+                &mut p2f_count_cache,
             )
         } else {
             HashMap::new()
@@ -1413,6 +1605,7 @@ impl Sampler {
                 &mut visited_at_depth,
                 &mut visited_in_ctx,
                 &mut cells_to_add,
+                Some(&mut p2f_count_cache),
                 deadline,
             ) {
                 break 'fill_ctx;
@@ -1455,6 +1648,7 @@ impl Sampler {
                             &mut visited_at_depth,
                             &mut visited_in_ctx,
                             &mut cells_to_add,
+                            Some(&mut p2f_count_cache),
                             deadline,
                         ) {
                             break 'fill_ctx;
@@ -1483,6 +1677,7 @@ impl Sampler {
                         &mut visited_at_depth,
                         &mut visited_in_ctx,
                         &mut cells_to_add,
+                        Some(&mut p2f_count_cache),
                         deadline,
                     ) {
                         break 'fill_ctx;
@@ -1582,6 +1777,7 @@ impl Sampler {
                     &mut visited_at_depth,
                     &mut visited_in_ctx,
                     &mut cells_to_add,
+                    Some(&mut p2f_count_cache),
                     deadline,
                 ) {
                     break 'fill_ctx;
@@ -1637,6 +1833,7 @@ impl Sampler {
         step_seed: u64,
         cutoff: Option<i64>,
         deadline: Instant,
+        p2f_count_cache: &mut HashMap<i32, usize>,
     ) -> HashMap<i32, usize> {
         let mut rng = StdRng::seed_from_u64(
             step_seed
@@ -1648,6 +1845,7 @@ impl Sampler {
         let bound = temporal_bound_us(target_ts, cutoff);
 
         let mut similar_node_visits: HashMap<i32, usize> = HashMap::new();
+        let mut valid_f2p_buf: Vec<i32> = Vec::with_capacity(self.max_f2p_nbrs);
 
         for _ in 0..num_walks {
             check_deadline(deadline);
@@ -1666,9 +1864,12 @@ impl Sampler {
                 let next_idx = match self.select_random_neighbor(
                     dataset,
                     current_idx,
+                    current_node,
                     bound,
                     target_ts,
                     &mut rng,
+                    p2f_count_cache,
+                    &mut valid_f2p_buf,
                 ) {
                     Some(idx) => idx,
                     None => break,
@@ -1681,30 +1882,40 @@ impl Sampler {
         similar_node_visits
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_random_neighbor(
         &self,
         dataset: &Dataset,
         current_idx: i32,
+        current_node: &ArchivedNode,
         bound: Option<i64>,
         target_ts: Option<i64>,
         rng: &mut StdRng,
+        p2f_count_cache: &mut HashMap<i32, usize>,
+        valid_f2p_buf: &mut Vec<i32>,
     ) -> Option<i32> {
-        let current_node = get_node(dataset, current_idx);
         let p2f_edges = get_p2f_edges(dataset, current_idx);
 
-        let valid_p2f_count = p2f_edges
-            .as_slice()
-            .partition_point(|edge| edge_visible_us(dataset, edge, bound, target_ts));
+        let valid_p2f_count = *p2f_count_cache.entry(current_idx).or_insert_with(|| {
+            p2f_edges
+                .as_slice()
+                .partition_point(|edge| edge_visible_us(dataset, edge, bound, target_ts))
+        });
 
+        valid_f2p_buf.clear();
         let f2p_edges = current_node.f2p_edges.as_slice();
-        let valid_f2p_count = if bound.is_some() || dataset.has_label_times() {
-            f2p_edges
-                .iter()
-                .filter(|edge| edge_visible_us(dataset, edge, bound, target_ts))
-                .count()
+        if bound.is_some() || dataset.has_label_times() {
+            for edge in f2p_edges {
+                if edge_visible_us(dataset, edge, bound, target_ts) {
+                    valid_f2p_buf.push(edge.node_idx.into());
+                }
+            }
         } else {
-            f2p_edges.len()
-        };
+            for edge in f2p_edges {
+                valid_f2p_buf.push(edge.node_idx.into());
+            }
+        }
+        let valid_f2p_count = valid_f2p_buf.len();
 
         let total_valid_neighbors = valid_f2p_count + valid_p2f_count;
         if total_valid_neighbors == 0 {
@@ -1713,15 +1924,7 @@ impl Sampler {
 
         let rand_idx = rng.random_range(0..total_valid_neighbors);
         if rand_idx < valid_f2p_count {
-            Some(
-                f2p_edges
-                    .iter()
-                    .filter(|edge| edge_visible_us(dataset, edge, bound, target_ts))
-                    .nth(rand_idx)
-                    .unwrap()
-                    .node_idx
-                    .into(),
-            )
+            Some(valid_f2p_buf[rand_idx])
         } else {
             Some(p2f_edges[rand_idx - valid_f2p_count].node_idx.into())
         }
@@ -1851,15 +2054,15 @@ impl Sampler {
         local_ctx_size: usize,
         bfs_width: usize,
         visited_at_depth: &mut HashMap<i32, usize>,
+        mut target_p2f_cache: Option<&mut HashMap<i32, usize>>,
         deadline: Instant,
     ) -> Vec<(i32, usize)> {
         let mut result: Vec<(i32, usize)> = Vec::with_capacity(128);
 
         let start_node = get_node(dataset, start_idx);
-        let bound = temporal_bound_us(
-            dataset.node_ts_us(start_idx),
-            temporal_bound_us(target_ts, cutoff),
-        );
+        let target_bound = temporal_bound_us(target_ts, cutoff);
+        let bound = temporal_bound_us(dataset.node_ts_us(start_idx), target_bound);
+        let use_cache = bound.is_some() && bound == target_bound;
         let mut num_cells = 0;
 
         let mut f2p_ftr: Vec<(usize, i32)> = Vec::with_capacity(64);
@@ -1909,7 +2112,15 @@ impl Sampler {
 
             let p2f_edges = get_p2f_edges(dataset, node_idx);
 
-            let valid_edges = if bound.is_some() {
+            let valid_edges = if use_cache
+                && let Some(cache) = target_p2f_cache.as_deref_mut()
+            {
+                *cache.entry(node_idx).or_insert_with(|| {
+                    p2f_edges
+                        .as_slice()
+                        .partition_point(|edge| edge_visible_us(dataset, edge, bound, target_ts))
+                })
+            } else if bound.is_some() {
                 p2f_edges
                     .as_slice()
                     .partition_point(|edge| edge_visible_us(dataset, edge, bound, target_ts))
@@ -1984,6 +2195,7 @@ fn extend_with_seed_bfs(
     visited_at_depth: &mut HashMap<i32, usize>,
     visited_in_ctx: &mut HashSet<i32>,
     cells_to_add: &mut Vec<(i32, usize, i32, i32, i32)>,
+    target_p2f_cache: Option<&mut HashMap<i32, usize>>,
     deadline: Instant,
 ) -> bool {
     let target_ts = dataset.node_ts_us(target_node_idx);
@@ -1997,6 +2209,7 @@ fn extend_with_seed_bfs(
         local_ctx_size,
         bfs_width,
         visited_at_depth,
+        target_p2f_cache,
         deadline,
     );
 
@@ -2176,6 +2389,20 @@ fn edge_visible_us(
     bound: Option<i64>,
     target_ts: Option<i64>,
 ) -> bool {
+    if edge.table_type == ArchivedTableType::Db
+        && let (Some(b), Some(ts)) = (bound, edge.timestamp.as_ref())
+    {
+        let ts_sec = i32::from(*ts) as i64;
+        if ts_sec > i32::MIN as i64 && ts_sec < i32::MAX as i64 {
+            let b_sec = b.div_euclid(1_000_000);
+            if ts_sec < b_sec {
+                return true;
+            }
+            if ts_sec > b_sec {
+                return false;
+            }
+        }
+    }
     let idx: i32 = edge.node_idx.into();
     let vis = dataset.node_vis_us(idx);
     if vis == Some(i64::MAX) {
@@ -2336,10 +2563,11 @@ pub fn main(cli: Cli) {
     let mut sum = 0;
     let mut sum_sq = 0;
     let mut rng = rand::rng();
+    let cfg = sampler.default_config();
     for _ in 0..cli.num_trials {
         let tic = Instant::now();
         let batch_idx = rng.random_range(0..sampler.len(cli.bs));
-        let _vecs = sampler.batch(Some(batch_idx), 0, cli.bs, cli.seq_len);
+        let _vecs = sampler.batch(Some(batch_idx), 0, cli.bs, cli.seq_len, &cfg);
         let elapsed = tic.elapsed().as_millis();
         sum += elapsed;
         sum_sq += elapsed * elapsed;

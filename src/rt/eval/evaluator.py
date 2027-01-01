@@ -8,6 +8,20 @@ from rt.data import EvalDataset, RustlerDataset
 from rt.utils import fmt_duration, log
 
 
+class _BatchConfigSampler:
+    def __init__(self, n_batches: int, config: tuple[int, int, bool, int]):
+        self.n_batches = n_batches
+        self.config = config
+
+    def __len__(self) -> int:
+        return self.n_batches
+
+    def __iter__(self):
+        lcs, bw, pl, seed = self.config
+        for i in range(self.n_batches):
+            yield (i, lcs, bw, pl, seed)
+
+
 class Evaluator:
     def __init__(
         self,
@@ -43,7 +57,7 @@ class Evaluator:
     ):
         self.tasks = [t for t in tasks if "synthetic" not in t.db_name]
         self.eval_splits = sorted({t.split for t in self.tasks if t.split})
-        self.ctx_size_list = ctx_size_list
+        self.ctx_size_list = list(ctx_size_list)
         self.eval_bs = eval_bs
         self.items_per_task = items_per_task
         self.global_rank = global_rank
@@ -53,13 +67,14 @@ class Evaluator:
         self.device = device
         self.allow_missing_targets = allow_missing_targets
 
-        max_eval_ctx_size = max(ctx_size_list)
+        max_eval_ctx_size = max(self.ctx_size_list)
+        self._max_ctx_size = max_eval_ctx_size
+        self._context_config = (local_ctx_size, bfs_width, prefer_latest, context_seed)
 
         self.eval_loaders = {}
-        self.eval_loader_iters = {}
+        self._batch_samplers = {}
 
         init_tic = time.time()
-        prefetch_time = 0.0
         total_items = 0
 
         for eval_task in self.tasks:
@@ -96,46 +111,89 @@ class Evaluator:
                 eval_bs=eval_bs,
                 eval_ctx_size=max_eval_ctx_size,
             )
+            n_batches = len(eval_dataset)
+            if self.items_per_task is not None:
+                n_batches = min(
+                    n_batches,
+                    max(1, self.items_per_task // self.eval_bs // world_size),
+                )
+            batch_sampler = _BatchConfigSampler(n_batches, self._context_config)
+            effective_workers = 0 if n_batches <= 1 else min(num_workers, n_batches)
+            self._batch_samplers[eval_task] = batch_sampler
             self.eval_loaders[eval_task] = DataLoader(
                 eval_dataset,
                 batch_size=None,
-                num_workers=num_workers,
-                prefetch_factor=prefetch_factor if num_workers > 0 else None,
-                persistent_workers=persistent_workers,
-                multiprocessing_context="fork" if num_workers > 0 else None,
+                sampler=batch_sampler,
+                num_workers=effective_workers,
+                prefetch_factor=prefetch_factor if effective_workers > 0 else None,
+                persistent_workers=persistent_workers and effective_workers > 0,
+                multiprocessing_context="fork" if effective_workers > 0 else None,
                 pin_memory=True,
                 in_order=True,
             )
-            _prefetch_tic = time.time()
-            self.eval_loader_iters[eval_task] = iter(self.eval_loaders[eval_task])
-            prefetch_time += time.time() - _prefetch_tic
         if local_rank == 0:
             log(
                 eval_tasks_loaded=len(self.tasks),
                 total_items=total_items,
                 elapsed=fmt_duration(time.time() - init_tic),
-                prefetch_time=fmt_duration(prefetch_time),
             )
 
+    def set_context(
+        self,
+        *,
+        local_ctx_size: int,
+        bfs_width: int,
+        prefer_latest: bool,
+        context_seed: int,
+    ) -> None:
+        assert 1 <= local_ctx_size <= self._max_ctx_size, (
+            f"local_ctx_size={local_ctx_size} must be in [1, {self._max_ctx_size}]"
+        )
+        assert bfs_width >= 1, f"bfs_width must be >= 1, got {bfs_width}"
+        self._context_config = (local_ctx_size, bfs_width, prefer_latest, context_seed)
+        for sampler in self._batch_samplers.values():
+            sampler.config = self._context_config
+
+    def close(self) -> None:
+        for loader in self.eval_loaders.values():
+            it = getattr(loader, "_iterator", None)
+            if it is not None and hasattr(it, "_shutdown_workers"):
+                it._shutdown_workers()
+            if hasattr(loader, "_iterator"):
+                loader._iterator = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def mem_guard(self, nets):
-        if not self.eval_loader_iters:
+        if not self.eval_loaders:
             return
-        eval_task = next(iter(self.eval_loader_iters))
+        eval_task = next(iter(self.eval_loaders))
+        eval_dataset = self.eval_loaders[eval_task].dataset
+        if len(eval_dataset) == 0:
+            return
         modes = [net.training for net in nets]
         with torch.inference_mode():
-            batch = next(self.eval_loader_iters[eval_task])
+            batch = eval_dataset[(0, *self._context_config)]
             batch.pop("batch_mask")
             for net in nets:
                 net.eval()
-                net.predict(batch, [max(self.ctx_size_list)], self.device, eval_task)
+                net.predict(batch, [self._max_ctx_size], self.device, eval_task)
         del batch
-        self.eval_loader_iters[eval_task] = iter(self.eval_loaders[eval_task])
         for net, was_training in zip(nets, modes, strict=True):
             net.train(was_training)
 
     def evaluate_raw(
         self, nets_with_prefix, eval_ctx_size_list_to_use, with_node_idxs=False
     ):
+        assert eval_ctx_size_list_to_use, "eval_ctx_size_list_to_use must be non-empty"
+        assert max(eval_ctx_size_list_to_use) <= self._max_ctx_size, (
+            f"eval ctx_size {max(eval_ctx_size_list_to_use)} exceeds evaluator max "
+            f"{self._max_ctx_size}"
+        )
         device = self.device
         ddp = self.ddp
         world_size = self.world_size
@@ -152,16 +210,7 @@ class Evaluator:
                 torch.cuda.synchronize(device)
 
         with torch.inference_mode():
-            for eval_task, eval_loader_iter in self.eval_loader_iters.items():
-                eval_loader = self.eval_loaders[eval_task]
-
-                n_batches = len(eval_loader.dataset)
-                if self.items_per_task is not None:
-                    n_batches = min(
-                        n_batches,
-                        max(1, self.items_per_task // self.eval_bs // world_size),
-                    )
-
+            for eval_task, eval_loader in self.eval_loaders.items():
                 preds_per_prefix_per_ctx = {
                     prefix: {ctx: [] for ctx in eval_ctx_size_list_to_use}
                     for _, prefix in nets_with_prefix
@@ -170,9 +219,13 @@ class Evaluator:
                 labels = []
                 batch_masks = []
                 node_idxs_acc = []
-                for _ in range(n_batches):
+                eval_loader_iter = iter(eval_loader)
+                while True:
                     _t = time.perf_counter()
-                    batch = next(eval_loader_iter)
+                    try:
+                        batch = next(eval_loader_iter)
+                    except StopIteration:
+                        break
                     t_load += time.perf_counter() - _t
 
                     batch_mask = batch.pop("batch_mask")
@@ -229,8 +282,6 @@ class Evaluator:
                         ).sum(dim=1)
                         assert nidx.size(0) == batch_mask.size(0)
                         node_idxs_acc.append(nidx)
-
-                self.eval_loader_iters[eval_task] = iter(eval_loader)
 
                 _t = time.perf_counter()
                 labels_cat = torch.cat(labels, dim=0).to(device)

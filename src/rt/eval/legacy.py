@@ -46,7 +46,7 @@ def run(
     print(f"\n{'task':40} {'metric':8} {'value':>9} {'n':>7}  {'align':>11}  debug")
     for task in tasks:
         model = model_for_task(task).to(device).to(torch.bfloat16)
-        ev = build_evaluator(
+        with build_evaluator(
             [task],
             pre_dir,
             embedder=LEGACY_EMBEDDER,
@@ -70,33 +70,33 @@ def run(
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=False,
             legacy_boolean=True,
-        )
-        for _task, _ctx, labels, preds_by_prefix, _nl, node_idxs in ev.evaluate_raw(
-            [(model, "")], [ctx_size], with_node_idxs=True
-        ):
-            preds = preds_by_prefix[""]
-            mname, mval, n, align, _ = _emit_and_score(
-                out_dir,
-                task,
-                pre_dir,
-                LEGACY_EMBEDDER,
-                labels,
-                preds,
-                node_idxs,
-            )
-            nm, nv = metric_for(task.task_type, labels, preds)
-            by_metric.setdefault(mname, []).append(mval)
-            results[f"{task.db_name}/{task.table_name}"] = {
-                "metric": mname,
-                "value": mval,
-                "n": n,
-            }
-            print(
-                f"{task.db_name + '/' + task.table_name:40} {mname:8} {mval:>9.4f} "
-                f"{n:>7}  {align:>11}  norm[{nm}]={nv:.4f}",
-                flush=True,
-            )
-        del model, ev
+        ) as ev:
+            for _task, _ctx, labels, preds_by_prefix, _nl, node_idxs in ev.evaluate_raw(
+                [(model, "")], [ctx_size], with_node_idxs=True
+            ):
+                preds = preds_by_prefix[""]
+                mname, mval, n, align, _ = _emit_and_score(
+                    out_dir,
+                    task,
+                    pre_dir,
+                    LEGACY_EMBEDDER,
+                    labels,
+                    preds,
+                    node_idxs,
+                )
+                nm, nv = metric_for(task.task_type, labels, preds)
+                by_metric.setdefault(mname, []).append(mval)
+                results[f"{task.db_name}/{task.table_name}"] = {
+                    "metric": mname,
+                    "value": mval,
+                    "n": n,
+                }
+                print(
+                    f"{task.db_name + '/' + task.table_name:40} {mname:8} {mval:>9.4f} "
+                    f"{n:>7}  {align:>11}  norm[{nm}]={nv:.4f}",
+                    flush=True,
+                )
+        del model
         if device == "cuda":
             torch.cuda.empty_cache()
 

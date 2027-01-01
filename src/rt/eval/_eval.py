@@ -257,7 +257,7 @@ def main(
     (items,) = {
         {"val": val_items_per_task, "test": test_items_per_task}[s] for s in splits
     }
-    ev = build_evaluator(
+    with build_evaluator(
         tasks,
         pre_dir,
         items_per_task=items,
@@ -267,16 +267,16 @@ def main(
         prefer_latest=pl,
         context_seed=context_seed,
         **eval_kwargs,
-    )
-    run_and_report(
-        net,
-        tasks,
-        pre_dir,
-        ctx_size=ctx_size,
-        csv_out_dir=csv_out_dir,
-        evaluator=ev,
-        embedder=embedder,
-    )
+    ) as ev:
+        run_and_report(
+            net,
+            tasks,
+            pre_dir,
+            ctx_size=ctx_size,
+            csv_out_dir=csv_out_dir,
+            evaluator=ev,
+            embedder=embedder,
+        )
     _teardown_dist(ddp)
 
 
@@ -489,71 +489,84 @@ def run_ensemble(
         best = tune["best"]
         scores = defaultdict(dict, tune["scores"])
         tuned = tune["tuned"]
-        for lcs, bw, pl in grid:
-            ctxs = [c for c in ctx_sizes if lcs <= c]
-            if not ctxs:
-                continue
-            if [lcs, bw, pl] in tune["done"]:
-                continue
-            acc = {}
-            for seed in range(val_ensemble_size):
-                ev = build_evaluator(
-                    val_tasks,
-                    pre_dir,
-                    items_per_task=val_items,
-                    ctx_size_list=ctxs,
-                    local_ctx_size=lcs,
-                    bfs_width=bw,
-                    prefer_latest=pl,
-                    context_seed=member_context_seed(context_seed, seed),
-                    **eval_kwargs,
-                )
-                for task, ctx, labels, preds_by_prefix, _nl in ev.evaluate_raw(
-                    [(model, "")], ctxs
-                ):
-                    key = (task.db_name, task.table_name, ctx)
-                    p = preds_by_prefix[""].astype(np.float64)
-                    if key not in acc:
-                        acc[key] = [labels, np.zeros_like(p), task.task_type]
-                    acc[key][1] += p
-            for (db, table, ctx), (labels, sp, task_type) in acc.items():
-                key = (db, table)
-                cfg = (ctx, lcs, bw, pl)
-                _, v = metric_for(task_type, labels, sp / val_ensemble_size)
-                if key not in best or _is_better(task_type, v, best[key]["value"]):
-                    best[key] = {"cfg": cfg, "value": v, "task_type": task_type}
-                scores[key][str(cfg)] = v
-                log(
-                    indent=1,
-                    tune_task="/".join(key),
-                    cfg=str(cfg).replace(" ", ""),
-                    ens_size=val_ensemble_size,
-                    value=f"{v:.4f}",
-                )
-                if use_wandb:
-                    metric = METRIC_NAMES[task_type]
-                    tuned.append([f"{db}/{table}", ctx, lcs, bw, pl, metric, v * 100])
-                    wandb.log(
-                        {
-                            "tune/idx": len(tuned),
-                            f"tune/{metric}/val/{db}/{table}": v * 100,
-                            f"tune/best/{metric}/val/{db}/{table}": (
-                                best[key]["value"] * 100
-                            ),
-                            "tune/ctx_size": ctx,
-                            "tune/local_ctx_size": lcs,
-                            "tune/bfs_width": bw,
-                            "tune/prefer_latest": int(pl),
-                            **{
-                                f"target/tune/{k}": tv
-                                for k, tv in targets.items()
-                                if "/val/" in k and not k.endswith("/mean")
-                            },
-                        }
-                    )
-            tune["done"].append([lcs, bw, pl])
-            state["tune"] = {**tune, "scores": dict(scores)}
-            save_state({"tune": state["tune"]})
+        todo_grid = [
+            (lcs, bw, pl)
+            for lcs, bw, pl in grid
+            if any(lcs <= c for c in ctx_sizes) and [lcs, bw, pl] not in tune["done"]
+        ]
+        if todo_grid:
+            first_lcs, first_bw, first_pl = todo_grid[0]
+            with build_evaluator(
+                val_tasks,
+                pre_dir,
+                items_per_task=val_items,
+                ctx_size_list=ctx_sizes,
+                local_ctx_size=first_lcs,
+                bfs_width=first_bw,
+                prefer_latest=first_pl,
+                context_seed=member_context_seed(context_seed, 0),
+                **eval_kwargs,
+            ) as ev:
+                for lcs, bw, pl in todo_grid:
+                    ctxs = [c for c in ctx_sizes if lcs <= c]
+                    acc = {}
+                    for seed in range(val_ensemble_size):
+                        ev.set_context(
+                            local_ctx_size=lcs,
+                            bfs_width=bw,
+                            prefer_latest=pl,
+                            context_seed=member_context_seed(context_seed, seed),
+                        )
+                        for task, ctx, labels, preds_by_prefix, _nl in ev.evaluate_raw(
+                            [(model, "")], ctxs
+                        ):
+                            key = (task.db_name, task.table_name, ctx)
+                            p = preds_by_prefix[""].astype(np.float64)
+                            if key not in acc:
+                                acc[key] = [labels, np.zeros_like(p), task.task_type]
+                            acc[key][1] += p
+                    for (db, table, ctx), (labels, sp, task_type) in acc.items():
+                        key = (db, table)
+                        cfg = (ctx, lcs, bw, pl)
+                        _, v = metric_for(task_type, labels, sp / val_ensemble_size)
+                        if key not in best or _is_better(
+                            task_type, v, best[key]["value"]
+                        ):
+                            best[key] = {"cfg": cfg, "value": v, "task_type": task_type}
+                        scores[key][str(cfg)] = v
+                        log(
+                            indent=1,
+                            tune_task="/".join(key),
+                            cfg=str(cfg).replace(" ", ""),
+                            ens_size=val_ensemble_size,
+                            value=f"{v:.4f}",
+                        )
+                        if use_wandb:
+                            metric = METRIC_NAMES[task_type]
+                            tuned.append(
+                                [f"{db}/{table}", ctx, lcs, bw, pl, metric, v * 100]
+                            )
+                            wandb.log(
+                                {
+                                    "tune/idx": len(tuned),
+                                    f"tune/{metric}/val/{db}/{table}": v * 100,
+                                    f"tune/best/{metric}/val/{db}/{table}": (
+                                        best[key]["value"] * 100
+                                    ),
+                                    "tune/ctx_size": ctx,
+                                    "tune/local_ctx_size": lcs,
+                                    "tune/bfs_width": bw,
+                                    "tune/prefer_latest": int(pl),
+                                    **{
+                                        f"target/tune/{k}": tv
+                                        for k, tv in targets.items()
+                                        if "/val/" in k and not k.endswith("/mean")
+                                    },
+                                }
+                            )
+                    tune["done"].append([lcs, bw, pl])
+                    state["tune"] = {**tune, "scores": dict(scores)}
+                    save_state({"tune": state["tune"]})
 
         if is_main:
             tuning_out_path = Path(tuning_out_path).expanduser()
@@ -630,8 +643,8 @@ def run_ensemble(
             ]
             for k, (labels, sp, ni) in test["acc"].items()
         }
-        for seed in range(test["seeds"], test_ensemble_size):
-            ev = build_evaluator(
+        if test["seeds"] < test_ensemble_size:
+            with build_evaluator(
                 tasks,
                 pre_dir,
                 items_per_task=test_items,
@@ -639,79 +652,93 @@ def run_ensemble(
                 local_ctx_size=lcs,
                 bfs_width=bw,
                 prefer_latest=pl,
-                context_seed=member_context_seed(context_seed, seed),
+                context_seed=member_context_seed(context_seed, test["seeds"]),
                 **eval_kwargs,
-            )
-            for task, ctx, labels, preds_by_prefix, _nl, node_idxs in ev.evaluate_raw(
-                [(model, "")], ctxs, with_node_idxs=True
-            ):
-                key = (task.db_name, task.table_name)
-                if ctx != won_ctx[key]:
-                    continue
-                p = preds_by_prefix[""].astype(np.float64)
-                if key not in acc:
-                    acc[key] = [labels, np.zeros_like(p), task, node_idxs]
-                acc[key][1] += p
-            size = seed + 1
-            full = size == test_ensemble_size
-            point: dict[str, dict[str, float]] = defaultdict(dict)
-            for key, (labels, sp, task, node_idxs) in acc.items():
-                preds = sp / size
-                mname, mval, n, align, _ = _emit_and_score(
-                    csv_out_dir if full else None,
-                    task,
-                    pre_dir,
-                    embedder,
-                    labels,
-                    preds,
-                    node_idxs,
-                )
-                curve[size][mname].append(mval)
-                if use_wandb:
-                    _, nv = metric_for(task.task_type, labels, preds)
-                    point[METRIC_NAMES[task.task_type]][
-                        f"{task.split}/{task.db_name}/{task.table_name}"
-                    ] = nv * 100.0
-                if full:
-                    results[f"{task.db_name}/{task.table_name}"] = {
-                        "metric": mname,
-                        "value": mval,
-                        "cfg": (won_ctx[key], lcs, bw, pl),
-                        "n": n,
-                    }
-                log(
-                    indent=1,
-                    task=f"{task.db_name}/{task.table_name}",
-                    cfg=str((won_ctx[key], lcs, bw, pl)).replace(" ", ""),
-                    ens_size=size,
-                    metric=mname,
-                    value=f"{mval:.4f}",
-                    n=n,
-                    align=align,
-                )
-            if use_wandb:
-                logged = {"ens_size": size}
-                for metric, per_task in point.items():
-                    logged.update({f"{metric}/{k}": v for k, v in per_task.items()})
-                    by_split = defaultdict(list)
-                    for k, v in per_task.items():
-                        by_split[k.split("/")[0]].append(v)
-                    for split, vs in by_split.items():
-                        logged[f"{metric}/{split}/mean"] = sum(vs) / len(vs)
-                logged.update({f"target/{k}": v for k, v in targets.items()})
-                wandb.log(logged)
-            save_state(
-                {
-                    "tune": state.get("tune"),
-                    "test": {
-                        "group": gi,
-                        "seeds": size,
-                        "acc": {k: [v[0], v[1], v[3]] for k, v in acc.items()},
-                        "curve": {k: dict(v) for k, v in curve.items()},
-                        "results": results,
-                    },
-                }
-            )
+            ) as ev:
+                for seed in range(test["seeds"], test_ensemble_size):
+                    ev.set_context(
+                        local_ctx_size=lcs,
+                        bfs_width=bw,
+                        prefer_latest=pl,
+                        context_seed=member_context_seed(context_seed, seed),
+                    )
+                    for (
+                        task,
+                        ctx,
+                        labels,
+                        preds_by_prefix,
+                        _nl,
+                        node_idxs,
+                    ) in ev.evaluate_raw([(model, "")], ctxs, with_node_idxs=True):
+                        key = (task.db_name, task.table_name)
+                        if ctx != won_ctx[key]:
+                            continue
+                        p = preds_by_prefix[""].astype(np.float64)
+                        if key not in acc:
+                            acc[key] = [labels, np.zeros_like(p), task, node_idxs]
+                        acc[key][1] += p
+                    size = seed + 1
+                    full = size == test_ensemble_size
+                    point: dict[str, dict[str, float]] = defaultdict(dict)
+                    for key, (labels, sp, task, node_idxs) in acc.items():
+                        preds = sp / size
+                        mname, mval, n, align, _ = _emit_and_score(
+                            csv_out_dir if full else None,
+                            task,
+                            pre_dir,
+                            embedder,
+                            labels,
+                            preds,
+                            node_idxs,
+                        )
+                        curve[size][mname].append(mval)
+                        if use_wandb:
+                            _, nv = metric_for(task.task_type, labels, preds)
+                            point[METRIC_NAMES[task.task_type]][
+                                f"{task.split}/{task.db_name}/{task.table_name}"
+                            ] = nv * 100.0
+                        if full:
+                            results[f"{task.db_name}/{task.table_name}"] = {
+                                "metric": mname,
+                                "value": mval,
+                                "cfg": (won_ctx[key], lcs, bw, pl),
+                                "n": n,
+                            }
+                        log(
+                            indent=1,
+                            task=f"{task.db_name}/{task.table_name}",
+                            cfg=str((won_ctx[key], lcs, bw, pl)).replace(" ", ""),
+                            ens_size=size,
+                            metric=mname,
+                            value=f"{mval:.4f}",
+                            n=n,
+                            align=align,
+                        )
+                    if use_wandb:
+                        logged = {"ens_size": size}
+                        for metric, per_task in point.items():
+                            logged.update(
+                                {f"{metric}/{k}": v for k, v in per_task.items()}
+                            )
+                            by_split = defaultdict(list)
+                            for k, v in per_task.items():
+                                by_split[k.split("/")[0]].append(v)
+                            for split, vs in by_split.items():
+                                logged[f"{metric}/{split}/mean"] = sum(vs) / len(vs)
+                        logged.update({f"target/{k}": v for k, v in targets.items()})
+                        wandb.log(logged)
+                    save_state(
+                        {
+                            "tune": state.get("tune"),
+                            "test": {
+                                "group": gi,
+                                "seeds": size,
+                                "acc": {k: [v[0], v[1], v[3]] for k, v in acc.items()},
+                                "curve": {k: dict(v) for k, v in curve.items()},
+                                "results": results,
+                            },
+                        }
+                    )
         test = {"group": gi + 1, "seeds": 0, "acc": {}, "curve": {}, "results": results}
     if not is_main:
         return results

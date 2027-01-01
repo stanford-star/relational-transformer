@@ -66,10 +66,25 @@ def move(batch, device):
 
 
 @torch.inference_mode()
-def eval_avg_metrics(evaluators, nets_with_prefix, ctx_size_list):
+def eval_avg_metrics(
+    evaluator,
+    seeds,
+    nets_with_prefix,
+    ctx_size_list,
+    *,
+    local_ctx_size: int,
+    bfs_width: int,
+    prefer_latest: bool,
+):
     metric_names = {"clf": "auroc", "reg": "nmae"}
     acc = {}
-    for evaluator in evaluators:
+    for context_seed in seeds:
+        evaluator.set_context(
+            local_ctx_size=local_ctx_size,
+            bfs_width=bfs_width,
+            prefer_latest=prefer_latest,
+            context_seed=context_seed,
+        )
         for task, ctx, labels, preds_by_prefix, _nl in evaluator.evaluate_raw(
             nets_with_prefix, ctx_size_list
         ):
@@ -81,14 +96,12 @@ def eval_avg_metrics(evaluators, nets_with_prefix, ctx_size_list):
                 acc[key][1] += p
 
     scores = {
-        p: {
-            s: {m: {} for m in metric_names.values()} for s in evaluators[0].eval_splits
-        }
+        p: {s: {m: {} for m in metric_names.values()} for s in evaluator.eval_splits}
         for _, p in nets_with_prefix
     }
     for (prefix, split, task_key, _ctx), (labels, summed, task) in acc.items():
         try:
-            _, v = metric_for(task.task_type, labels, summed / len(evaluators))
+            _, v = metric_for(task.task_type, labels, summed / len(seeds))
             v *= 100.0
         except ValueError:
             log(eval_metric_undefined=f"{prefix}/{split}/{task_key}")
@@ -537,49 +550,54 @@ def main(
         if grid4
         else [(None, lcs, b, p) for (lcs, b, p) in eval_lcs_bw_pl_grid]
     )
-    evaluators = (
+    eval_seeds = [_member_seed(member) for member in range(eval_ensemble_size)]
+    eval_specs = (
         [
             (
                 f"lcs{lcs}-bw{bw}-pl{int(pl)}_" if i else "",
                 [ctx] if ctx is not None else eval_ctx_size_list,
-                [
-                    Evaluator(
-                        tasks=val_tasks,
-                        pre_dir=eval_pre_dir,
-                        eval_bs=max(1, eval_tokens_per_gpu // max(eval_ctx_size_list)),
-                        ctx_size_list=eval_ctx_size_list,
-                        items_per_task=eval_items_per_task,
-                        num_workers=eval_num_workers,
-                        prefetch_factor=eval_prefetch_factor,
-                        persistent_workers=eval_num_workers > 0,
-                        local_ctx_size=lcs,
-                        bfs_width=bw,
-                        num_walks=eval_num_walks,
-                        walk_length=eval_walk_length,
-                        prefer_latest=pl,
-                        mmap_populate=eval_mmap_populate,
-                        legacy_boolean=False,
-                        embedder=embedder,
-                        d_text=d_text,
-                        shuffle_seed=eval_shuffle_seed,
-                        context_seed=_member_seed(member),
-                        vector_db_path=eval_vector_db_path,
-                        db_cutoff=db_cutoff,
-                        max_f2p_nbrs=max_f2p_nbrs,
-                        allow_missing_targets=False,
-                        global_rank=rank,
-                        local_rank=local_rank,
-                        world_size=world_size,
-                        ddp=ddp,
-                        device=device,
-                    )
-                    for member in range(eval_ensemble_size)
-                ],
+                lcs,
+                bw,
+                pl,
             )
             for i, (ctx, lcs, bw, pl) in enumerate(entries)
         ]
         if val_tasks
         else []
+    )
+    evaluator = (
+        Evaluator(
+            tasks=val_tasks,
+            pre_dir=eval_pre_dir,
+            eval_bs=max(1, eval_tokens_per_gpu // max(eval_ctx_size_list)),
+            ctx_size_list=eval_ctx_size_list,
+            items_per_task=eval_items_per_task,
+            num_workers=eval_num_workers,
+            prefetch_factor=eval_prefetch_factor,
+            persistent_workers=eval_num_workers > 0,
+            local_ctx_size=entries[0][1],
+            bfs_width=entries[0][2],
+            num_walks=eval_num_walks,
+            walk_length=eval_walk_length,
+            prefer_latest=entries[0][3],
+            mmap_populate=eval_mmap_populate,
+            legacy_boolean=False,
+            embedder=embedder,
+            d_text=d_text,
+            shuffle_seed=eval_shuffle_seed,
+            context_seed=eval_seeds[0],
+            vector_db_path=eval_vector_db_path,
+            db_cutoff=db_cutoff,
+            max_f2p_nbrs=max_f2p_nbrs,
+            allow_missing_targets=False,
+            global_rank=rank,
+            local_rank=local_rank,
+            world_size=world_size,
+            ddp=ddp,
+            device=device,
+        )
+        if eval_specs
+        else None
     )
 
     preempt = {"flag": False}
@@ -754,16 +772,26 @@ def main(
 
     def run_eval(step):
         nonlocal improved_at
-        if not evaluators:
+        if evaluator is None:
             return False
         nets = [(raw_net, "")] if eval_live else []
         if swa is not None:
             swa.sync_to(swa_net.named_parameters())
             nets.append((swa_net, "swa/"))
         metrics = {}
-        for tag, ctxs, members in evaluators:
+        for tag, ctxs, lcs, bw, pl in eval_specs:
             tagged_nets = [(n, tag + p) for n, p in nets]
-            metrics.update(eval_avg_metrics(members, tagged_nets, ctxs))
+            metrics.update(
+                eval_avg_metrics(
+                    evaluator,
+                    eval_seeds,
+                    tagged_nets,
+                    ctxs,
+                    local_ctx_size=lcs,
+                    bfs_width=bw,
+                    prefer_latest=pl,
+                )
+            )
         if is_main and (step > 0 or can_select_init_model) and consider(metrics, step):
             improved_at = step
         if is_main and use_wandb:
@@ -822,8 +850,8 @@ def main(
     evaled_at = resume_evaled_at if start_step > 0 else None
     is_cuda = device.startswith("cuda")
 
-    if evaluators:
-        evaluators[0][2][0].mem_guard([n for n in (raw_net, swa_net) if n is not None])
+    if evaluator is not None:
+        evaluator.mem_guard([n for n in (raw_net, swa_net) if n is not None])
         if is_main:
             if is_cuda:
                 torch.cuda.synchronize()
@@ -833,165 +861,171 @@ def main(
                 peak=fmt_bytes(torch.cuda.max_memory_allocated()) if is_cuda else "-",
             )
     measure_mem = is_cuda
-    while step < total_steps:
-        if eval_freq and step % eval_freq == 0 and step != evaled_at:
-            stop_early = run_eval(step)
-            evaled_at = step
-            checkpoint(step)
-            if improved_at == step and any(
+    try:
+        while step < total_steps:
+            if eval_freq and step % eval_freq == 0 and step != evaled_at:
+                stop_early = run_eval(step)
+                evaled_at = step
+                checkpoint(step)
+                if improved_at == step and any(
+                    b is not None for by_kind in best.values() for b in by_kind.values()
+                ):
+                    publish_best()
+                prune_ckpts(step)
+                save_resume(step)
+                if stop_early:
+                    break
+                step_t0 = time.perf_counter()
+
+            total_loss = 0.0
+            load_time = 0.0
+            if multi_ctx:
+                t_load = time.perf_counter()
+                micro_batches = next(it)
+                load_time += time.perf_counter() - t_load
+            else:
+                micro_batches = None
+            step_grad_accum = len(micro_batches) if multi_ctx else grad_accum
+            for micro in range(step_grad_accum):
+                if multi_ctx:
+                    raw_batch = micro_batches[micro]
+                else:
+                    t_load = time.perf_counter()
+                    raw_batch = next(it)
+                    load_time += time.perf_counter() - t_load
+                batch = move(raw_batch, device)
+                sync = not (ddp and micro < step_grad_accum - 1)
+                with contextlib.nullcontext() if sync else net.no_sync():
+                    out = net(batch, return_embeddings=False)
+                    loss = out[0] / step_grad_accum
+                    loss.backward()
+                total_loss += loss.item()
+
+            if measure_mem:
+                torch.cuda.synchronize()
+                mem_post_bwd = torch.cuda.memory_allocated()
+
+            for n, p in raw_net.named_parameters():
+                master[n].grad = None if p.grad is None else p.grad.float()
+            norm = torch.nn.utils.get_total_norm(
+                [t.grad for t in master.values() if t.grad is not None]
+            )
+            torch.nn.utils.clip_grads_with_norm_(master.values(), grad_norm_max, norm)
+            for o in opts:
+                o.step()
+            if delta_base is not None and wd:
+                factor = scheds[0].get_last_lr()[0] * wd
+                with torch.no_grad():
+                    for n, t in master.items():
+                        if n in delta_base:
+                            t.add_(delta_base[n] - t, alpha=factor)
+            master_to_net()
+            if measure_mem:
+                torch.cuda.synchronize()
+                peak_step = torch.cuda.max_memory_allocated()
+                mem_pre_zero = torch.cuda.memory_allocated()
+            for o in opts:
+                o.zero_grad(set_to_none=True)
+            raw_net.zero_grad(set_to_none=True)
+            if measure_mem:
+                torch.cuda.synchronize()
+                mem_grads = mem_pre_zero - torch.cuda.memory_allocated()
+                mem_opt = mem_pre_zero - mem_post_bwd
+                mem_fixed = mem_params + mem_resident
+                mem_framework = mem_post_bwd - mem_fixed - mem_grads
+                if is_main:
+                    log(
+                        gpu_mem_peak=fmt_bytes(peak_step),
+                        reserved=fmt_bytes(torch.cuda.max_memory_reserved()),
+                        params=fmt_bytes(mem_params),
+                        resident=fmt_bytes(mem_resident),
+                        framework=fmt_bytes(mem_framework),
+                        grads=fmt_bytes(mem_grads),
+                        optimizer=fmt_bytes(mem_opt),
+                        activations=fmt_bytes(peak_step - mem_fixed - mem_framework),
+                    )
+                torch.cuda.reset_peak_memory_stats()
+                measure_mem = False
+            for s in scheds:
+                s.step()
+            if swa is not None:
+                swa.update(master.items())
+            step += 1
+
+            total_loss, stop = reduce_step_stats(total_loss)
+
+            step_time = time.perf_counter() - step_t0
+            step_t0 = time.perf_counter()
+
+            if is_main and step == start_step + 1:
+                log(
+                    time_to_first_step=fmt_duration(time.time() - start_tic),
+                    compile_time=fmt_duration(step_time),
+                )
+
+            if is_main and use_wandb:
+                wandb.log(
+                    {
+                        "step": step,
+                        "epoch": step * epochs_per_step,
+                        "train/loss": total_loss,
+                        "train/lr": scheds[0].get_last_lr()[0],
+                        "train/grad_norm": float(norm),
+                        "train/sec_per_step": step_time,
+                        "train/load_time": load_time,
+                        **{f"target/{k}": v for k, v in targets.items()},
+                    },
+                    step=step,
+                )
+
+            if time.perf_counter() - last_resume_t >= resume_save_mins * 60:
+                save_resume(step)
+                last_resume_t = time.perf_counter()
+                step_t0 = time.perf_counter()
+                if is_main:
+                    log(resume_saved_at_step=step, every_mins=resume_save_mins)
+
+            if stop:
+                if is_main:
+                    log(preempted_at_step=step, action="save_resume_and_exit")
+                save_resume(step)
+                if use_wandb:
+                    wandb.finish()
+                if ddp:
+                    dist.barrier()
+                    dist.destroy_process_group()
+                return
+
+            if deadline is not None:
+                time_up = time.perf_counter() >= deadline
+                if ddp:
+                    flag = torch.tensor(
+                        [1 if (is_main and time_up) else 0], device=device
+                    )
+                    dist.broadcast(flag, src=0)
+                    time_up = bool(flag.item())
+                if time_up:
+                    if is_main:
+                        log(time_limit_reached_at_step=step, max_seconds=max_seconds)
+                    break
+
+        if step != evaled_at:
+            has_best = any(
                 b is not None for by_kind in best.values() for b in by_kind.values()
-            ):
-                publish_best()
+            )
+            if not (time_up and has_best):
+                run_eval(step)
+                evaled_at = step
+            checkpoint(step)
+            publish_best()
             prune_ckpts(step)
             save_resume(step)
-            if stop_early:
-                break
-            step_t0 = time.perf_counter()
-
-        total_loss = 0.0
-        load_time = 0.0
-        if multi_ctx:
-            t_load = time.perf_counter()
-            micro_batches = next(it)
-            load_time += time.perf_counter() - t_load
-        else:
-            micro_batches = None
-        step_grad_accum = len(micro_batches) if multi_ctx else grad_accum
-        for micro in range(step_grad_accum):
-            if multi_ctx:
-                raw_batch = micro_batches[micro]
-            else:
-                t_load = time.perf_counter()
-                raw_batch = next(it)
-                load_time += time.perf_counter() - t_load
-            batch = move(raw_batch, device)
-            sync = not (ddp and micro < step_grad_accum - 1)
-            with contextlib.nullcontext() if sync else net.no_sync():
-                out = net(batch, return_embeddings=False)
-                loss = out[0] / step_grad_accum
-                loss.backward()
-            total_loss += loss.item()
-
-        if measure_mem:
-            torch.cuda.synchronize()
-            mem_post_bwd = torch.cuda.memory_allocated()
-
-        for n, p in raw_net.named_parameters():
-            master[n].grad = None if p.grad is None else p.grad.float()
-        norm = torch.nn.utils.get_total_norm(
-            [t.grad for t in master.values() if t.grad is not None]
-        )
-        torch.nn.utils.clip_grads_with_norm_(master.values(), grad_norm_max, norm)
-        for o in opts:
-            o.step()
-        if delta_base is not None and wd:
-            factor = scheds[0].get_last_lr()[0] * wd
-            with torch.no_grad():
-                for n, t in master.items():
-                    if n in delta_base:
-                        t.add_(delta_base[n] - t, alpha=factor)
-        master_to_net()
-        if measure_mem:
-            torch.cuda.synchronize()
-            peak_step = torch.cuda.max_memory_allocated()
-            mem_pre_zero = torch.cuda.memory_allocated()
-        for o in opts:
-            o.zero_grad(set_to_none=True)
-        raw_net.zero_grad(set_to_none=True)
-        if measure_mem:
-            torch.cuda.synchronize()
-            mem_grads = mem_pre_zero - torch.cuda.memory_allocated()
-            mem_opt = mem_pre_zero - mem_post_bwd
-            mem_fixed = mem_params + mem_resident
-            mem_framework = mem_post_bwd - mem_fixed - mem_grads
-            if is_main:
-                log(
-                    gpu_mem_peak=fmt_bytes(peak_step),
-                    reserved=fmt_bytes(torch.cuda.max_memory_reserved()),
-                    params=fmt_bytes(mem_params),
-                    resident=fmt_bytes(mem_resident),
-                    framework=fmt_bytes(mem_framework),
-                    grads=fmt_bytes(mem_grads),
-                    optimizer=fmt_bytes(mem_opt),
-                    activations=fmt_bytes(peak_step - mem_fixed - mem_framework),
-                )
-            torch.cuda.reset_peak_memory_stats()
-            measure_mem = False
-        for s in scheds:
-            s.step()
-        if swa is not None:
-            swa.update(master.items())
-        step += 1
-
-        total_loss, stop = reduce_step_stats(total_loss)
-
-        step_time = time.perf_counter() - step_t0
-        step_t0 = time.perf_counter()
-
-        if is_main and step == start_step + 1:
-            log(
-                time_to_first_step=fmt_duration(time.time() - start_tic),
-                compile_time=fmt_duration(step_time),
-            )
-
-        if is_main and use_wandb:
-            wandb.log(
-                {
-                    "step": step,
-                    "epoch": step * epochs_per_step,
-                    "train/loss": total_loss,
-                    "train/lr": scheds[0].get_last_lr()[0],
-                    "train/grad_norm": float(norm),
-                    "train/sec_per_step": step_time,
-                    "train/load_time": load_time,
-                    **{f"target/{k}": v for k, v in targets.items()},
-                },
-                step=step,
-            )
-
-        if time.perf_counter() - last_resume_t >= resume_save_mins * 60:
-            save_resume(step)
-            last_resume_t = time.perf_counter()
-            step_t0 = time.perf_counter()
-            if is_main:
-                log(resume_saved_at_step=step, every_mins=resume_save_mins)
-
-        if stop:
-            if is_main:
-                log(preempted_at_step=step, action="save_resume_and_exit")
-            save_resume(step)
-            if use_wandb:
-                wandb.finish()
-            if ddp:
-                dist.barrier()
-                dist.destroy_process_group()
-            return
-
-        if deadline is not None:
-            time_up = time.perf_counter() >= deadline
-            if ddp:
-                flag = torch.tensor([1 if (is_main and time_up) else 0], device=device)
-                dist.broadcast(flag, src=0)
-                time_up = bool(flag.item())
-            if time_up:
-                if is_main:
-                    log(time_limit_reached_at_step=step, max_seconds=max_seconds)
-                break
-
-    if step != evaled_at:
-        has_best = any(
-            b is not None for by_kind in best.values() for b in by_kind.values()
-        )
-        if not (time_up and has_best):
-            run_eval(step)
-            evaled_at = step
-        checkpoint(step)
-        publish_best()
-        prune_ckpts(step)
-        save_resume(step)
-    if is_main:
-        log(load_with=f"rt.model.load_rt_model('{out_dir}/best_clf.safetensors')")
-    if use_wandb:
-        wandb.finish()
-    if ddp:
-        dist.destroy_process_group()
+        if is_main:
+            log(load_with=f"rt.model.load_rt_model('{out_dir}/best_clf.safetensors')")
+        if use_wandb:
+            wandb.finish()
+        if ddp:
+            dist.destroy_process_group()
+    finally:
+        if evaluator is not None:
+            evaluator.close()

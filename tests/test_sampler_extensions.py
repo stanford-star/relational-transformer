@@ -1455,3 +1455,431 @@ def test_train_max_seconds_validation_and_early_stop(
     with safe_open(run_dir / "latest.safetensors", framework="pt") as h:
         step = int((h.metadata() or {})["step"])
     assert 1 <= step < 500
+
+
+def test_pre_1970_negative_and_clamped_timestamps_fast_path_parity(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    us = timedelta(microseconds=1)
+    t_epoch = datetime(1970, 1, 1, 0, 0, 0)
+    t_neg_sec = datetime(1969, 12, 31, 23, 59, 59, 0)
+    t_neg_hi = datetime(1969, 12, 31, 23, 59, 59, 500_000)
+    t_neg_prev = datetime(1969, 12, 31, 23, 59, 58, 999_999)
+    t_clamped_lo = datetime(1900, 6, 1, 0, 0, 0)
+    t_clamped_lo2 = datetime(1900, 6, 1, 0, 0, 1)
+    t_clamped_hi = datetime(2050, 6, 1, 0, 0, 0)
+    t_clamped_hi2 = datetime(2050, 6, 1, 0, 0, 0, 1)
+
+    pl.DataFrame({"pk": [0], "name": ["e0"], "ts": [t_clamped_lo]}).write_parquet(
+        ds_dir / "db" / "entities.parquet"
+    )
+    event_times = [
+        t_clamped_lo,
+        t_clamped_lo2,
+        t_neg_prev,
+        t_neg_sec,
+        t_neg_hi - us,
+        t_neg_hi,
+        t_neg_hi + us,
+        t_epoch,
+        t_clamped_hi,
+        t_clamped_hi2,
+    ]
+    pl.DataFrame(
+        {
+            "pk": list(range(len(event_times))),
+            "eid": [0] * len(event_times),
+            "val": [float(i) for i in range(len(event_times))],
+            "ts": event_times,
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "negts",
+                "tables": {
+                    "entities": {"pkey": "pk", "time_col": "ts"},
+                    "events": {
+                        "pkey": "pk",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                },
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "eid": [0],
+            "vis": [t_clamped_lo],
+            "lt": [t_clamped_lo],
+            "y": [0.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "eid": [0, 0, 0, 0],
+            "vis": [t_clamped_lo, t_neg_sec, t_neg_hi, t_clamped_hi],
+            "lt": pl.Series([None, None, None, None], dtype=pl.Datetime("us")),
+            "y": pl.Series([None, None, None, None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "entities",
+                "entity_col": "eid",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "negts")
+
+    info = json.loads((pre_dir / "negts" / "table_info.json").read_text())
+    ev_off = info["events:Db"]["node_idx_offset"]
+
+    expected_visible = [
+        {0},
+        {0, 1, 2, 3},
+        {0, 1, 2, 3, 4, 5},
+        {0, 1, 2, 3, 4, 5, 6, 7, 8},
+    ]
+    for row, exp_ids in enumerate(expected_visible):
+        s = _sample_one(
+            pre_dir,
+            "negts",
+            "test",
+            row,
+            ctx_size=256,
+            local_ctx_size=256,
+            bfs_width=64,
+            allow_missing_targets=True,
+        )
+        seen_ev = {
+            n - ev_off
+            for n in s["node_idxs"][~s["is_padding"]].tolist()
+            if ev_off <= n < ev_off + len(event_times)
+        }
+        assert seen_ev == exp_ids
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_reusable_evaluator_and_weak_dataset_cache_bit_exact_parity(
+    tmp_path: Path, num_workers: int
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    n_entities = 6
+    n_events = 200
+    pl.DataFrame(
+        {
+            "pk": list(range(n_entities)),
+            "name": [f"e{i}" for i in range(n_entities)],
+            "ts": [t0] * n_entities,
+        }
+    ).write_parquet(ds_dir / "db" / "entities.parquet")
+    pl.DataFrame(
+        {
+            "pk": list(range(n_events)),
+            "eid": [i % n_entities for i in range(n_events)],
+            "val": [float(i) for i in range(n_events)],
+            "ts": [t0 + timedelta(minutes=i + 1) for i in range(n_events)],
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "reuse",
+                "tables": {
+                    "entities": {"pkey": "pk", "time_col": "ts"},
+                    "events": {
+                        "pkey": "pk",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                },
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "eid": [i % n_entities for i in range(16)],
+            "vis": [t0 + timedelta(minutes=10 + i * 5) for i in range(16)],
+            "lt": [t0 + timedelta(minutes=12 + i * 5) for i in range(16)],
+            "seed": pl.Series(list(range(1, 17)), dtype=pl.UInt64),
+            "y": [float(i % 2) for i in range(16)],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "eid": [i % n_entities for i in range(8)],
+            "vis": [t0 + timedelta(minutes=120 + i * 5) for i in range(8)],
+            "lt": pl.Series([None] * 8, dtype=pl.Datetime("us")),
+            "seed": pl.Series(list(range(101, 109)), dtype=pl.UInt64),
+            "y": [float(i % 2) for i in range(8)],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "entities",
+                "entity_col": "eid",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+                "seed_col": "seed",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "reuse")
+
+    tasks = get_tasks(str(pre_dir), [("reuse", "task")], ("val",))
+
+    class CaptureNet(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: list[dict[str, torch.Tensor]] = []
+
+        def predict(self, batch, ctx_size_list, device, eval_task):
+            del device, eval_task
+            self.seen.append(
+                {k: v.clone() for k, v in batch.items() if isinstance(v, torch.Tensor)}
+            )
+            bs = batch["node_idxs"].shape[0]
+            return {c: torch.zeros(bs, dtype=torch.float32) for c in ctx_size_list}
+
+    configs = [
+        (64, 16, False, 11),
+        (32, 4, True, 22),
+        (64, 8, True, 33),
+        (32, 16, False, 44),
+    ]
+    common = {
+        "embedder": "all-MiniLM-L12-v2",
+        "d_text": 384,
+        "device": "cpu",
+        "ctx_size_list": [32, 64],
+        "num_walks": 50,
+        "walk_length": 6,
+        "tokens_per_gpu": 128,
+        "items_per_task": 8,
+        "num_workers": num_workers,
+        "prefer_latest": configs[0][2],
+        "local_ctx_size": configs[0][0],
+        "bfs_width": configs[0][1],
+        "context_seed": configs[0][3],
+        "shuffle_seed": 7,
+        "mmap_populate": False,
+        "prefetch_factor": 2,
+        "vector_db_path": None,
+        "db_cutoff": None,
+        "max_f2p_nbrs": 5,
+        "allow_missing_targets": False,
+    }
+
+    with build_evaluator(tasks, str(pre_dir), **common) as shared_ev:
+        for lcs, bw, pl_flag, seed in configs:
+            net_reused = CaptureNet()
+            shared_ev.set_context(
+                local_ctx_size=lcs,
+                bfs_width=bw,
+                prefer_latest=pl_flag,
+                context_seed=seed,
+            )
+            list(
+                shared_ev.evaluate_raw(
+                    [(net_reused, "")], [32, 64], with_node_idxs=True
+                )
+            )
+
+            net_fresh = CaptureNet()
+            with build_evaluator(
+                tasks,
+                str(pre_dir),
+                **{
+                    **common,
+                    "local_ctx_size": lcs,
+                    "bfs_width": bw,
+                    "prefer_latest": pl_flag,
+                    "context_seed": seed,
+                },
+            ) as fresh_ev:
+                list(
+                    fresh_ev.evaluate_raw(
+                        [(net_fresh, "")], [32, 64], with_node_idxs=True
+                    )
+                )
+
+            assert len(net_reused.seen) == len(net_fresh.seen) == 4
+            for b_reused, b_fresh in zip(net_reused.seen, net_fresh.seen, strict=True):
+                assert b_reused.keys() == b_fresh.keys()
+                for k in b_reused:
+                    torch.testing.assert_close(
+                        b_reused[k], b_fresh[k], atol=0.0, rtol=0.0
+                    )
+
+        with pytest.raises(AssertionError, match="local_ctx_size=128"):
+            shared_ev.set_context(
+                local_ctx_size=128,
+                bfs_width=16,
+                prefer_latest=False,
+                context_seed=0,
+            )
+        ds_inner = next(iter(shared_ev.eval_loaders.values())).dataset.rustler_dataset
+        with pytest.raises(BaseException, match="local_ctx_size=128"):
+            ds_inner.sampler.batch_with_config_py(0, 2, 64, 128, 16, False, 0)
+
+        with build_evaluator(
+            tasks, str(pre_dir), **{**common, "mmap_populate": True}
+        ) as pop_ev:
+            net_pop = CaptureNet()
+            list(pop_ev.evaluate_raw([(net_pop, "")], [32, 64], with_node_idxs=True))
+            assert len(net_pop.seen) == 4
+
+        meta_path = pre_dir / "reuse" / "meta.json"
+        orig_meta = meta_path.read_text()
+        meta_path.write_text(
+            json.dumps({**json.loads(orig_meta), "max_f2p_nbrs": 9}, indent=2) + "\n"
+        )
+        try:
+            with pytest.raises(
+                BaseException,
+                match="db reuse has up to 9 f2p neighbors per node, exceeding max_f2p_nbrs=5",
+            ):
+                build_evaluator(tasks, str(pre_dir), **common)
+        finally:
+            meta_path.write_text(orig_meta)
+
+
+def test_high_degree_hub_walk_cache_and_determinism(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    n_trips = 4000
+    pl.DataFrame(
+        {"pk": [0, 1, 2, 3], "name": ["s0", "s1", "s2", "s3"], "ts": [t0] * 4}
+    ).write_parquet(ds_dir / "db" / "stations.parquet")
+    pl.DataFrame(
+        {
+            "pk": list(range(n_trips)),
+            "start_id": [i % 4 for i in range(n_trips)],
+            "end_id": [(i + 1) % 4 for i in range(n_trips)],
+            "dur": [float(i % 60) for i in range(n_trips)],
+            "ts": [t0 + timedelta(seconds=i + 1) for i in range(n_trips)],
+        }
+    ).write_parquet(ds_dir / "db" / "trips.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "hub",
+                "tables": {
+                    "stations": {"pkey": "pk", "time_col": "ts"},
+                    "trips": {
+                        "pkey": "pk",
+                        "time_col": "ts",
+                        "fkeys": {"start_id": "stations", "end_id": "stations"},
+                    },
+                },
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "sid": [i % 4 for i in range(20)],
+            "vis": [t0 + timedelta(seconds=500 + i * 50) for i in range(20)],
+            "lt": [t0 + timedelta(seconds=510 + i * 50) for i in range(20)],
+            "seed": pl.Series(list(range(1, 21)), dtype=pl.UInt64),
+            "y": [float(i % 2) for i in range(20)],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "sid": [0],
+            "vis": [t0 + timedelta(seconds=2000)],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([999], dtype=pl.UInt64),
+            "y": pl.Series([None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "stations",
+                "entity_col": "sid",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+                "seed_col": "seed",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "hub")
+
+    s1 = _sample_one(
+        pre_dir,
+        "hub",
+        "test",
+        0,
+        ctx_size=256,
+        local_ctx_size=128,
+        bfs_width=32,
+        num_walks=1000,
+        context_seed=42,
+        max_f2p_nbrs=2,
+        allow_missing_targets=True,
+    )
+    s2 = _sample_one(
+        pre_dir,
+        "hub",
+        "test",
+        0,
+        ctx_size=256,
+        local_ctx_size=128,
+        bfs_width=32,
+        num_walks=1000,
+        context_seed=42,
+        max_f2p_nbrs=2,
+        allow_missing_targets=True,
+    )
+    for k in (
+        "node_idxs",
+        "f2p_nbr_idxs",
+        "col_name_idxs",
+        "number_values",
+        "is_targets",
+        "is_padding",
+    ):
+        np.testing.assert_array_equal(s1[k], s2[k])
+    info = json.loads((pre_dir / "hub" / "table_info.json").read_text())
+    tr_off = info["trips:Db"]["node_idx_offset"]
+    seen_trips = [
+        n - tr_off
+        for n in s1["node_idxs"][~s1["is_padding"]].tolist()
+        if tr_off <= n < tr_off + n_trips
+    ]
+    assert seen_trips
+    assert max(seen_trips) < 2000
