@@ -49,6 +49,10 @@ class Evaluator:
         db_cutoff,
         max_f2p_nbrs,
         allow_missing_targets,
+        p2f_latest,
+        p2f_stratify,
+        p2f_detail_dfs,
+        emit_p2f_stats,
         global_rank,
         local_rank,
         world_size,
@@ -108,6 +112,10 @@ class Evaluator:
                 db_cutoff=db_cutoff,
                 max_f2p_nbrs=max_f2p_nbrs,
                 allow_missing_targets=allow_missing_targets,
+                p2f_latest=p2f_latest,
+                p2f_stratify=p2f_stratify,
+                p2f_detail_dfs=p2f_detail_dfs,
+                emit_p2f_stats=emit_p2f_stats,
             )
             total_items += rustler_dataset.num_items
             eval_dataset = EvalDataset(

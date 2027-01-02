@@ -51,6 +51,10 @@ def _sample_one(
     db_cutoff: str | int | None = None,
     max_f2p_nbrs: int = 5,
     allow_missing_targets: bool | None = None,
+    p2f_latest: bool = False,
+    p2f_stratify: bool = False,
+    p2f_detail_dfs: bool = False,
+    emit_p2f_stats: bool = False,
 ) -> dict[str, np.ndarray]:
     tasks = get_tasks(str(pre_dir), [(db_name, task_name)], (split,))
     allow_missing = (
@@ -82,6 +86,10 @@ def _sample_one(
         db_cutoff=db_cutoff,
         max_f2p_nbrs=max_f2p_nbrs,
         allow_missing_targets=allow_missing,
+        p2f_latest=p2f_latest,
+        p2f_stratify=p2f_stratify,
+        p2f_detail_dfs=p2f_detail_dfs,
+        emit_p2f_stats=emit_p2f_stats,
     )
     info = json.loads((pre_dir / db_name / "table_info.json").read_text())
     cap = {"train": "Train", "val": "Val", "test": "Test"}[split]
@@ -597,6 +605,10 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
             db_cutoff=None,
             max_f2p_nbrs=width,
             allow_missing_targets=False,
+            p2f_latest=False,
+            p2f_stratify=False,
+            p2f_detail_dfs=False,
+            emit_p2f_stats=False,
         )
         batch = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, 32))
         assert batch["f2p_nbr_idxs"].shape == (1, 32, width)
@@ -628,6 +640,10 @@ def test_legacy_v1_sidecar_absence_and_checkpoint_load(tmp_path: Path) -> None:
                 db_cutoff=None,
                 max_f2p_nbrs=5,
                 allow_missing_targets=True,
+                p2f_latest=False,
+                p2f_stratify=False,
+                p2f_detail_dfs=False,
+                emit_p2f_stats=False,
             )
             test_batch_5 = ds_test._process_batch(
                 ds_test.sampler.batch_for_nodes_py([test_node_idx], 0, 32)
@@ -847,6 +863,10 @@ def test_fail_loud_invariants(tmp_path: Path) -> None:
         db_cutoff=None,
         max_f2p_nbrs=5,
         allow_missing_targets=False,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
+        emit_p2f_stats=False,
     )
     info = json.loads((pre_dir / "inv" / "table_info.json").read_text())
     node_idx = info["task:Train"]["node_idx_offset"]
@@ -940,6 +960,10 @@ def test_allow_missing_targets_guard_and_eval_scoring_rejection(
         db_cutoff=None,
         max_f2p_nbrs=5,
         allow_missing_targets=False,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
+        emit_p2f_stats=False,
     )
     batch_strict = EvalDataset(ds_strict, eval_bs=2, eval_ctx_size=32)[0]
     assert int(batch_strict["batch_mask"].sum()) == 1
@@ -972,6 +996,10 @@ def test_allow_missing_targets_guard_and_eval_scoring_rejection(
         db_cutoff=None,
         max_f2p_nbrs=5,
         allow_missing_targets=True,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
+        emit_p2f_stats=False,
     )
     batch_allow = EvalDataset(ds_allow, eval_bs=2, eval_ctx_size=32)[0]
     assert int(batch_allow["batch_mask"].sum()) == 2
@@ -999,6 +1027,10 @@ def test_allow_missing_targets_guard_and_eval_scoring_rejection(
         db_cutoff=None,
         max_f2p_nbrs=5,
         allow_missing_targets=True,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
+        emit_p2f_stats=False,
     )
     with pytest.raises(AssertionError, match="allow_missing_targets=False"):
         run_and_report(
@@ -1378,6 +1410,8 @@ def test_train_max_seconds_validation_and_early_stop(
         "compile": False,
         "materialize_attn_masks": True,
         "loss_fn": "bce",
+        "use_rel_time_emb": False,
+        "use_degree_features": False,
         "load_ckpt_path": None,
         "delta_base_path": None,
         "db_task_list": [("tm", "task")],
@@ -1405,12 +1439,16 @@ def test_train_max_seconds_validation_and_early_stop(
         "total_bs": 2,
         "total_steps": 500,
         "early_stop_after_steps": None,
+        "early_stop_patience_mult": 0.0,
+        "early_stop_max_steps": None,
+        "early_stop_trend_guard": False,
         "can_select_init_model": True,
         "swa_momentum": None,
         "seed": 0,
         "mmap_populate": False,
         "timeout_per_item": 30.0,
         "eval_freq": 500,
+        "early_eval_steps": [],
         "keep_all_ckpts": False,
         "vector_db_path": None,
         "db_cutoff": None,
@@ -1442,6 +1480,9 @@ def test_train_max_seconds_validation_and_early_stop(
         "out_root": str(tmp_path / "out"),
         "max_seconds": 0.0,
         "max_f2p_nbrs": 5,
+        "p2f_latest": False,
+        "p2f_stratify": False,
+        "p2f_detail_dfs": False,
     }
     with pytest.raises(AssertionError, match="max_seconds must be positive"):
         train_main(**base_args)
@@ -1694,6 +1735,10 @@ def test_reusable_evaluator_and_weak_dataset_cache_bit_exact_parity(
         "db_cutoff": None,
         "max_f2p_nbrs": 5,
         "allow_missing_targets": False,
+        "p2f_latest": False,
+        "p2f_stratify": False,
+        "p2f_detail_dfs": False,
+        "emit_p2f_stats": False,
     }
 
     with build_evaluator(tasks, str(pre_dir), **common) as shared_ev:
@@ -2182,6 +2227,8 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
         compile=False,
         materialize_attn_masks=True,
         loss_fn="ce",
+        use_rel_time_emb=False,
+        use_degree_features=False,
         load_ckpt_path=str(base_ckpt_dir),
         delta_base_path=None,
         db_task_list=[("mc", "task")],
@@ -2209,16 +2256,23 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
         total_bs=2,
         total_steps=2,
         early_stop_after_steps=None,
+        early_stop_patience_mult=0.0,
+        early_stop_max_steps=None,
+        early_stop_trend_guard=False,
         can_select_init_model=False,
         swa_momentum=0.9,
         seed=0,
         mmap_populate=False,
         timeout_per_item=30.0,
         eval_freq=2,
+        early_eval_steps=[],
         keep_all_ckpts=False,
         vector_db_path=None,
         db_cutoff=None,
         max_f2p_nbrs=1,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
         eval_live=False,
         resume_save_mins=60.0,
         eval_splits=["val"],
@@ -2264,6 +2318,8 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
         compile=False,
         materialize_attn_masks=True,
         loss_fn="ce",
+        use_rel_time_emb=False,
+        use_degree_features=False,
         load_ckpt_path=str(best_ckpt),
         delta_base_path=str(base_ckpt_dir),
         db_task_list=[("mc", "task")],
@@ -2291,16 +2347,23 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
         total_bs=2,
         total_steps=2,
         early_stop_after_steps=None,
+        early_stop_patience_mult=0.0,
+        early_stop_max_steps=None,
+        early_stop_trend_guard=False,
         can_select_init_model=False,
         swa_momentum=0.9,
         seed=1,
         mmap_populate=False,
         timeout_per_item=30.0,
         eval_freq=None,
+        early_eval_steps=[],
         keep_all_ckpts=False,
         vector_db_path=None,
         db_cutoff=None,
         max_f2p_nbrs=1,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
         eval_live=False,
         resume_save_mins=60.0,
         eval_splits=[],
@@ -2348,6 +2411,8 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
             compile=False,
             materialize_attn_masks=True,
             loss_fn="ce",
+            use_rel_time_emb=False,
+            use_degree_features=False,
             load_ckpt_path=str(base_ckpt_dir),
             delta_base_path=None,
             db_task_list=[("mc", "task")],
@@ -2375,16 +2440,23 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
             total_bs=2,
             total_steps=1,
             early_stop_after_steps=None,
+            early_stop_patience_mult=0.0,
+            early_stop_max_steps=None,
+            early_stop_trend_guard=False,
             can_select_init_model=False,
             swa_momentum=0.9,
             seed=0,
             mmap_populate=False,
             timeout_per_item=30.0,
             eval_freq=None,
+            early_eval_steps=[],
             keep_all_ckpts=False,
             vector_db_path=None,
             db_cutoff=None,
             max_f2p_nbrs=1,
+            p2f_latest=False,
+            p2f_stratify=False,
+            p2f_detail_dfs=False,
             eval_live=False,
             resume_save_mins=60.0,
             eval_splits=[],
@@ -2469,3 +2541,704 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
         eval_mod._emit_and_score = orig_emit
     assert len(seen_preds) == 1
     np.testing.assert_allclose(seen_preds[0], softmax(ambiguous_logits), atol=1e-6)
+
+
+def test_p2f_sampling_stratified_recency_detail_dfs_and_all_node_p2f_stats(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+
+    pl.DataFrame({"eid": [0], "name": ["entity_0"]}).write_parquet(
+        ds_dir / "db" / "entities.parquet"
+    )
+    pl.DataFrame(
+        {"did": [0], "eid": [0], "detail_val": [99.0], "ts": [t0 + timedelta(days=1)]}
+    ).write_parquet(ds_dir / "db" / "detail.parquet")
+    pl.DataFrame(
+        {
+            "rid": [0, 1],
+            "eid": [0, 0],
+            "rare_val": [10.0, 20.0],
+            "ts": [t0 + timedelta(days=2), t0 + timedelta(days=3)],
+        }
+    ).write_parquet(ds_dir / "db" / "rare_child.parquet")
+    n_events = 120
+    pl.DataFrame(
+        {
+            "evid": list(range(n_events)),
+            "eid": [0] * n_events,
+            "ev_val": [float(i) for i in range(n_events)],
+            "ts": [t0 + timedelta(hours=i) for i in range(n_events)],
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    n_grand = 10
+    pl.DataFrame(
+        {
+            "gid": list(range(n_grand)),
+            "rid": [0] * n_grand,
+            "g_val": [float(i) for i in range(n_grand)],
+            "ts": [t0 + timedelta(days=2, hours=i) for i in range(n_grand)],
+        }
+    ).write_parquet(ds_dir / "db" / "grand_events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "p2f",
+                "tables": {
+                    "entities": {"pkey": "eid"},
+                    "detail": {
+                        "pkey": "did",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                    "rare_child": {
+                        "pkey": "rid",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                    "events": {
+                        "pkey": "evid",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                    "grand_events": {
+                        "pkey": "gid",
+                        "time_col": "ts",
+                        "fkeys": {"rid": "rare_child"},
+                    },
+                },
+            }
+        )
+    )
+    query_ts = t0 + timedelta(hours=90)
+    pl.DataFrame({"eid": [0], "ts": [query_ts], "y": [1.0]}).write_parquet(
+        ds_dir / "tasks" / "task" / "train.parquet"
+    )
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "entities",
+                "entity_col": "eid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "p2f")
+    info = json.loads((pre_dir / "p2f" / "table_info.json").read_text())
+
+    plain = _sample_one(
+        pre_dir,
+        "p2f",
+        "train",
+        0,
+        ctx_size=256,
+        local_ctx_size=256,
+        bfs_width=12,
+        num_walks=0,
+        prefer_latest=True,
+        max_f2p_nbrs=1,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
+        emit_p2f_stats=False,
+    )
+    assert "p2f_stats" not in plain
+    assert "datetime_values_f32" in plain
+    assert "timestamps_i64" in plain
+
+    strat = _sample_one(
+        pre_dir,
+        "p2f",
+        "train",
+        0,
+        ctx_size=256,
+        local_ctx_size=256,
+        bfs_width=12,
+        num_walks=0,
+        prefer_latest=True,
+        max_f2p_nbrs=1,
+        p2f_latest=True,
+        p2f_stratify=True,
+        p2f_detail_dfs=True,
+        emit_p2f_stats=True,
+    )
+    assert strat["p2f_stats"].shape == (256, 8)
+    valid = ~strat["is_padding"]
+    visited = set(strat["node_idxs"][valid].tolist())
+    detail_idx = info["detail:Db"]["node_idx_offset"]
+    rare0_idx = info["rare_child:Db"]["node_idx_offset"]
+    rare1_idx = rare0_idx + 1
+    ev_off = info["events:Db"]["node_idx_offset"]
+    ent_idx = info["entities:Db"]["node_idx_offset"]
+
+    assert detail_idx in visited
+    assert rare0_idx in visited and rare1_idx in visited
+    ev_visited = [n - ev_off for n in visited if ev_off <= n < ev_off + n_events]
+    assert ev_visited
+    assert max(ev_visited) <= 90
+    assert any(idx >= 85 for idx in ev_visited)
+
+    ent_mask = valid & (strat["node_idxs"] == ent_idx)
+    assert ent_mask.any()
+    ent_stats = strat["p2f_stats"][ent_mask][0]
+    assert np.isclose(ent_stats[0], np.log1p(91 + 1 + 2), atol=0.05)
+    assert ent_stats[6] == 1.0
+
+    rare0_mask = valid & (strat["node_idxs"] == rare0_idx)
+    assert rare0_mask.any()
+    rare0_stats = strat["p2f_stats"][rare0_mask][0]
+    assert np.isclose(rare0_stats[0], np.log1p(n_grand), atol=1e-4)
+    assert rare0_stats[6] == 1.0
+
+
+def test_timestamps_i64_year_2050_and_datetime_f32(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t_future = datetime(2050, 6, 15, 12, 0, 0)
+    t_query = datetime(2050, 6, 20, 12, 0, 0)
+    pl.DataFrame(
+        {"pk": [0, 1], "ts": [t_future, t_future + timedelta(hours=1)], "x": [1.0, 2.0]}
+    ).write_parquet(ds_dir / "db" / "items.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "y2050", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+    pl.DataFrame({"iid": [0], "ts": [t_query], "y": [3.0]}).write_parquet(
+        ds_dir / "tasks" / "task" / "train.parquet"
+    )
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "y2050")
+
+    sample = _sample_one(
+        pre_dir,
+        "y2050",
+        "train",
+        0,
+        ctx_size=32,
+        local_ctx_size=32,
+        num_walks=0,
+        max_f2p_nbrs=1,
+    )
+    expected_query = int((t_query - datetime(1970, 1, 1)).total_seconds())
+    expected_item = int((t_future - datetime(1970, 1, 1)).total_seconds())
+    assert expected_query > 2**31 - 1
+    assert expected_item > 2**31 - 1
+    valid = ~sample["is_padding"]
+    ts64 = sample["timestamps_i64"][valid]
+    assert expected_query in ts64.tolist()
+    assert expected_item in ts64.tolist()
+    assert sample["datetime_values_f32"].dtype == np.float32
+
+    from rt.model.net import _rel_time_features
+
+    feats = _rel_time_features(
+        torch.from_numpy(sample["timestamps_i64"][None, :]),
+        torch.from_numpy(sample["is_targets"][None, :]),
+        torch.from_numpy(sample["is_padding"][None, :]),
+    )
+    assert feats.shape == (1, 32, 19)
+    assert torch.isfinite(feats).all()
+    item_pos = np.flatnonzero(valid & (sample["timestamps_i64"] == expected_item))[0]
+    assert np.isclose(
+        float(feats[0, item_pos, 2]),
+        np.log1p((expected_query - expected_item) / 86400.0),
+        atol=1e-4,
+    )
+
+
+def test_quantile_head_rel_time_and_degree_features_parity_and_roundtrip(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame(
+        {
+            "pk": [0, 1, 2, 3],
+            "x": [1.0, 2.0, 3.0, 4.0],
+            "ts": [t0 + timedelta(days=i) for i in range(4)],
+        }
+    ).write_parquet(ds_dir / "db" / "items.parquet")
+    pl.DataFrame(
+        {
+            "ev": list(range(12)),
+            "pk": [i % 4 for i in range(12)],
+            "v": [float(i) for i in range(12)],
+            "ts": [t0 + timedelta(days=i // 4, hours=i) for i in range(12)],
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "qdb",
+                "tables": {
+                    "items": {"pkey": "pk", "time_col": "ts"},
+                    "events": {
+                        "pkey": "ev",
+                        "time_col": "ts",
+                        "fkeys": {"pk": "items"},
+                    },
+                },
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "iid": [0, 1, 2, 3],
+            "ts": [t0 + timedelta(days=10 + i) for i in range(4)],
+            "y": [0.0, 0.0, 5.0, 25.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "iid": [0, 1, 2, 3],
+            "ts": [t0 + timedelta(days=20 + i) for i in range(4)],
+            "y": [0.0, 1.0, 10.0, 20.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "qdb")
+
+    torch.manual_seed(0)
+    base_net = RelationalTransformer(
+        num_blocks=0,
+        d_model=32,
+        d_text=384,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="huber",
+    )
+    with torch.no_grad():
+        base_net.dec_dict["number"].weight.normal_(0.0, 0.1)
+        base_net.dec_dict["number"].bias.fill_(0.25)
+
+    from rt.model import save_model
+
+    base_ckpt = tmp_path / "base_ckpt"
+    base_ckpt.mkdir()
+    save_model(base_net.state_dict(), base_ckpt / "model.safetensors")
+    (base_ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "embedder": "all-MiniLM-L12-v2",
+                "d_text": 384,
+                "checkpoint_file": "model.safetensors",
+                "model": {
+                    "num_blocks": 0,
+                    "d_model": 32,
+                    "d_text": 384,
+                    "num_heads": 2,
+                    "d_ff": 64,
+                    "materialize_attn_masks": True,
+                    "loss_fn": "huber",
+                },
+            }
+        )
+    )
+
+    q_net = RelationalTransformer(
+        num_blocks=0,
+        d_model=32,
+        d_text=384,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="quantile",
+        use_rel_time_emb=True,
+        use_degree_features=True,
+    )
+    q_net.load_state_dict(base_net.state_dict(), strict=False)
+
+    tasks = get_tasks(str(pre_dir), [("qdb", "task")], ("train",))
+    ds = RustlerDataset(
+        tasks=tasks,
+        pre_dir=str(pre_dir),
+        global_rank=0,
+        local_rank=0,
+        world_size=1,
+        local_ctx_size_list=[32],
+        bfs_width_list=[16],
+        num_walks=10,
+        walk_length=3,
+        prefer_latest_list=[True],
+        mask_prob_max=0.0,
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        shuffle_seed=0,
+        context_seed=0,
+        items_per_task=-1,
+        quiet=True,
+        ignore_data_errors=False,
+        mmap_populate=False,
+        legacy_boolean=False,
+        timeout_per_item=30.0,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=1,
+        allow_missing_targets=False,
+        p2f_latest=True,
+        p2f_stratify=True,
+        p2f_detail_dfs=True,
+        emit_p2f_stats=True,
+    )
+    batch = EvalDataset(ds, eval_bs=2, eval_ctx_size=32)[0]
+    batch.pop("batch_mask")
+    base_net = base_net.eval().to(torch.bfloat16)
+    q_net = q_net.eval().to(torch.bfloat16)
+    with torch.inference_mode():
+        _, yhat_base, _, _ = base_net(batch, return_embeddings=False)
+        loss_q, yhat_q, _, _ = q_net(batch, return_embeddings=False)
+    assert torch.isfinite(loss_q)
+    torch.testing.assert_close(
+        yhat_q["number"], yhat_base["number"], atol=0.0, rtol=0.0
+    )
+
+    multi_batch = {k: v.clone() for k, v in batch.items()}
+    multi_batch["is_targets"][:, 1] = True
+    loss_multi, yhat_multi, _, _ = q_net(multi_batch, return_embeddings=False)
+    assert torch.isfinite(loss_multi)
+    assert yhat_multi["number"].shape == (2, 32, 1)
+
+    no_stats = {k: v for k, v in batch.items() if k != "p2f_stats"}
+    with pytest.raises(AssertionError, match="use_degree_features=True requires"):
+        q_net(no_stats, return_embeddings=False)
+
+    from rt.train._train import main as train_main
+
+    out_root = tmp_path / "out"
+    train_main(
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        num_blocks=0,
+        d_model=32,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="quantile",
+        use_rel_time_emb=True,
+        use_degree_features=True,
+        load_ckpt_path=str(base_ckpt),
+        delta_base_path=None,
+        db_task_list=[("qdb", "task")],
+        train_splits=["train"],
+        pre_dir=str(pre_dir),
+        stage_dir=None,
+        tokens_per_gpu=64,
+        num_workers=0,
+        prefetch_factor=2,
+        ctx_size_list=[32],
+        local_ctx_size_list=[32],
+        bfs_width_list=[16],
+        prefer_latest_list=[True],
+        num_walks=10,
+        walk_length=3,
+        mask_prob_max=0.0,
+        items_per_task=100,
+        delta_finetune=True,
+        optimizer="adamw",
+        lr=1e-3,
+        wd=0.1,
+        lr_warmup_steps=0,
+        lr_decay_steps=0,
+        grad_norm_max=1.0,
+        total_bs=2,
+        total_steps=3,
+        early_stop_after_steps=2,
+        early_stop_patience_mult=0.5,
+        early_stop_max_steps=4,
+        early_stop_trend_guard=True,
+        can_select_init_model=True,
+        swa_momentum=0.9,
+        seed=0,
+        mmap_populate=False,
+        timeout_per_item=30.0,
+        eval_freq=3,
+        early_eval_steps=[0, 1],
+        keep_all_ckpts=False,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=1,
+        p2f_latest=True,
+        p2f_stratify=True,
+        p2f_detail_dfs=True,
+        eval_live=False,
+        resume_save_mins=60.0,
+        eval_splits=["val"],
+        eval_db_task_list=[("qdb", "task")],
+        eval_pre_dir=str(pre_dir),
+        eval_tokens_per_gpu=64,
+        eval_num_workers=0,
+        eval_prefetch_factor=2,
+        eval_num_walks=10,
+        eval_walk_length=3,
+        eval_items_per_task=4,
+        eval_ctx_size_list=[32],
+        eval_mmap_populate=False,
+        eval_shuffle_seed=0,
+        eval_context_seed=0,
+        eval_ensemble_size=1,
+        eval_vector_db_path=None,
+        eval_lcs_bw_pl_grid=[(32, 16, True)],
+        eval_ctx_lcs_bw_pl_grid=None,
+        run_id="q_r1",
+        targets={},
+        project="p",
+        wandb_entity=None,
+        run_name="q_r1",
+        wandb_disabled=True,
+        out_root=str(out_root),
+        max_seconds=None,
+    )
+    run_dir = out_root / "no-wandb-entity" / "p" / "q_r1"
+    saved_cfg = json.loads((run_dir / "config.json").read_text())
+    assert saved_cfg["model"]["loss_fn"] == "quantile"
+    assert saved_cfg["model"]["use_rel_time_emb"] is True
+    assert saved_cfg["model"]["use_degree_features"] is True
+    ckpt_path = run_dir / "best_swa_reg.safetensors"
+    assert ckpt_path.is_file()
+
+    reloaded = RelationalTransformer.from_pretrained(str(ckpt_path), device="cpu")
+    assert reloaded.loss_fn == "quantile"
+    assert reloaded.use_rel_time_emb is True
+    assert reloaded.use_degree_features is True
+    assert reloaded.quantile_delta is not None
+    assert reloaded.quantile_delta.out_features == 21
+    reloaded = reloaded.eval().to(torch.bfloat16)
+    with torch.inference_mode():
+        _, yhat_rt, _, _ = reloaded(batch, return_embeddings=False)
+    assert torch.isfinite(yhat_rt["number"]).all()
+
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "config.json").write_text((run_dir / "config.json").read_text())
+    corrupt_sd = {
+        k: v for k, v in reloaded.state_dict().items() if k != "rel_time_enc.2.weight"
+    }
+    save_model(corrupt_sd, corrupt_dir / "model.safetensors")
+    with pytest.raises(RuntimeError, match="Missing key"):
+        RelationalTransformer.from_pretrained(str(corrupt_dir), device="cpu")
+
+
+def test_adaptive_patience_bug_fix_early_evals_and_trend_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame(
+        {"pk": [0, 1, 2, 3], "x": [1.0, 2.0, 3.0, 4.0], "ts": [t0] * 4}
+    ).write_parquet(ds_dir / "db" / "items.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "pat", "tables": {"items": {"pkey": "pk", "time_col": "ts"}}}
+        )
+    )
+    pl.DataFrame(
+        {
+            "iid": [0, 1, 2, 3],
+            "ts": [t0 + timedelta(days=i + 1) for i in range(4)],
+            "y": [0.0, 1.0, 0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "iid": [0, 1],
+            "ts": [t0 + timedelta(days=10), t0 + timedelta(days=11)],
+            "y": [0.0, 1.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "iid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "pat")
+
+    import rt.train._train as train_mod
+
+    eval_steps: list[int] = []
+    call_idx = {"n": 0}
+    scores_by_call = [
+        (80.0, 50.0),
+        (79.0, 55.0),
+        (78.0, 60.0),
+        (77.0, 65.0),
+        (76.0, 70.0),
+    ]
+
+    def fake_eval_avg(
+        _evaluator,
+        _seeds,
+        nets_with_prefix,
+        _ctxs,
+        *,
+        local_ctx_size,
+        bfs_width,
+        prefer_latest,
+    ):
+        del local_ctx_size, bfs_width, prefer_latest
+        idx = min(call_idx["n"] // 2, len(scores_by_call) - 1)
+        is_second = call_idx["n"] % 2 == 1
+        val = scores_by_call[idx][1 if is_second else 0]
+        if not is_second:
+            eval_steps.append(idx)
+        call_idx["n"] += 1
+        return {p: {"val": {"auroc": {"mean": val}}} for _, p in nets_with_prefix}
+
+    monkeypatch.setattr(train_mod, "eval_avg_metrics", fake_eval_avg)
+
+    out_root = tmp_path / "out"
+    base_args = {
+        "embedder": "all-MiniLM-L12-v2",
+        "d_text": 384,
+        "num_blocks": 0,
+        "d_model": 32,
+        "num_heads": 2,
+        "d_ff": 64,
+        "compile": False,
+        "materialize_attn_masks": True,
+        "loss_fn": "bce",
+        "use_rel_time_emb": False,
+        "use_degree_features": False,
+        "load_ckpt_path": None,
+        "delta_base_path": None,
+        "db_task_list": [("pat", "task")],
+        "train_splits": ["train"],
+        "pre_dir": str(pre_dir),
+        "stage_dir": None,
+        "tokens_per_gpu": 64,
+        "num_workers": 0,
+        "prefetch_factor": 2,
+        "ctx_size_list": [32],
+        "local_ctx_size_list": [32],
+        "bfs_width_list": [16],
+        "prefer_latest_list": [False],
+        "num_walks": 10,
+        "walk_length": 3,
+        "mask_prob_max": 0.0,
+        "items_per_task": 100,
+        "delta_finetune": False,
+        "optimizer": "adamw",
+        "lr": 1e-3,
+        "wd": 0.0,
+        "lr_warmup_steps": 0,
+        "lr_decay_steps": 0,
+        "grad_norm_max": 1.0,
+        "total_bs": 2,
+        "total_steps": 10,
+        "early_stop_after_steps": 3,
+        "early_stop_patience_mult": 0.5,
+        "early_stop_max_steps": 6,
+        "early_stop_trend_guard": False,
+        "can_select_init_model": True,
+        "swa_momentum": 0.9,
+        "seed": 0,
+        "mmap_populate": False,
+        "timeout_per_item": 30.0,
+        "eval_freq": 5,
+        "early_eval_steps": [0, 1, 3],
+        "keep_all_ckpts": False,
+        "vector_db_path": None,
+        "db_cutoff": None,
+        "max_f2p_nbrs": 1,
+        "p2f_latest": False,
+        "p2f_stratify": False,
+        "p2f_detail_dfs": False,
+        "eval_live": False,
+        "resume_save_mins": 60.0,
+        "eval_splits": ["val"],
+        "eval_db_task_list": [("pat", "task")],
+        "eval_pre_dir": str(pre_dir),
+        "eval_tokens_per_gpu": 64,
+        "eval_num_workers": 0,
+        "eval_prefetch_factor": 2,
+        "eval_num_walks": 10,
+        "eval_walk_length": 3,
+        "eval_items_per_task": 2,
+        "eval_ctx_size_list": [32],
+        "eval_mmap_populate": False,
+        "eval_shuffle_seed": 0,
+        "eval_context_seed": 0,
+        "eval_ensemble_size": 1,
+        "eval_vector_db_path": None,
+        "eval_lcs_bw_pl_grid": [(32, 16, False)],
+        "eval_ctx_lcs_bw_pl_grid": [(32, 32, 16, False), (32, 32, 8, True)],
+        "run_id": "pat_r1",
+        "targets": {},
+        "project": "p",
+        "wandb_entity": None,
+        "run_name": "pat_r1",
+        "wandb_disabled": True,
+        "out_root": str(out_root),
+        "max_seconds": None,
+    }
+
+    with pytest.raises(AssertionError, match="early_stop_patience_mult"):
+        train_mod.main(**{**base_args, "early_stop_patience_mult": -0.1})
+    with pytest.raises(AssertionError, match="early_stop_max_steps"):
+        train_mod.main(**{**base_args, "early_stop_max_steps": 2})
+
+    train_mod.main(**base_args)
+    run_dir = out_root / "no-wandb-entity" / "p" / "pat_r1"
+    ck = torch.load(run_dir / "resume.pt", map_location="cpu", weights_only=True)
+    assert ck["step"] == 3
+    assert ck["improved_at"] == 0
+    assert ck["best"]["clf"]["swa"]["step"] == 0
+    assert len(ck["val_hist"]["clf"]) == 3
+    assert len(eval_steps) == 3

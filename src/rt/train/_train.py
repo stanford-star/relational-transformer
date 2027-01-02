@@ -143,6 +143,8 @@ def main(
     compile: bool,
     materialize_attn_masks: bool,
     loss_fn: str,
+    use_rel_time_emb: bool,
+    use_degree_features: bool,
     load_ckpt_path: str | None,
     delta_base_path: str | None,
     db_task_list: list[tuple[str, str]] | str,
@@ -170,16 +172,23 @@ def main(
     total_bs: int,
     total_steps: int,
     early_stop_after_steps: int | None,
+    early_stop_patience_mult: float,
+    early_stop_max_steps: int | None,
+    early_stop_trend_guard: bool,
     can_select_init_model: bool,
     swa_momentum: float | None,
     seed: int,
     mmap_populate: bool,
     timeout_per_item: float,
     eval_freq: int | None,
+    early_eval_steps: list[int],
     keep_all_ckpts: bool,
     vector_db_path: str | None,
     db_cutoff: str | int | None,
     max_f2p_nbrs: int,
+    p2f_latest: bool,
+    p2f_stratify: bool,
+    p2f_detail_dfs: bool,
     eval_live: bool = True,
     resume_save_mins: float,
     eval_splits: list[str],
@@ -221,6 +230,26 @@ def main(
     assert early_stop_after_steps is None or "val" in eval_splits, (
         f"early_stop_after_steps={early_stop_after_steps} needs a val metric, "
         f"but eval_splits={eval_splits}"
+    )
+    assert early_stop_after_steps is None or early_stop_after_steps >= 1, (
+        f"early_stop_after_steps must be >= 1, got {early_stop_after_steps}"
+    )
+    assert early_stop_patience_mult >= 0.0, (
+        f"early_stop_patience_mult must be >= 0, got {early_stop_patience_mult}"
+    )
+    assert early_stop_max_steps is None or early_stop_max_steps >= 1, (
+        f"early_stop_max_steps must be >= 1, got {early_stop_max_steps}"
+    )
+    assert (
+        early_stop_after_steps is None
+        or early_stop_max_steps is None
+        or early_stop_max_steps >= early_stop_after_steps
+    ), (
+        f"early_stop_max_steps={early_stop_max_steps} must be >= "
+        f"early_stop_after_steps={early_stop_after_steps}"
+    )
+    assert all(s >= 0 for s in early_eval_steps), (
+        f"early_eval_steps must be non-negative, got {early_eval_steps}"
     )
 
     assert 0 <= lr_decay_steps <= total_steps, (
@@ -310,6 +339,8 @@ def main(
                 materialize_attn_masks=materialize_attn_masks,
                 loss_fn=loss_fn,
                 num_classes=num_classes,
+                use_rel_time_emb=use_rel_time_emb,
+                use_degree_features=use_degree_features,
             )
             .to(device)
             .to(torch.bfloat16)
@@ -338,7 +369,15 @@ def main(
     def _is_muon(name, p):
         if p.ndim != 2 or min(p.shape) == 1:
             return False
-        return not name.startswith(("enc_dict.", "dec_dict."))
+        return not name.startswith(
+            (
+                "enc_dict.",
+                "dec_dict.",
+                "rel_time_enc.",
+                "degree_enc.",
+                "quantile_delta.",
+            )
+        )
 
     def _is_decayed(name, p):
         return p.ndim >= 2 and min(p.shape) > 1
@@ -412,6 +451,7 @@ def main(
     assert kinds, "eval_live=False needs swa_momentum: nothing would be scored"
     best = {tt: {k: None for k in kinds} for tt, _, _ in BEST_METRICS}
     per_cfg = {tt: {} for tt, _, _ in BEST_METRICS}
+    val_hist: dict[str, list[float]] = {tt: [] for tt, _, _ in BEST_METRICS}
     improved_at = 0
     start_step = 0
     resume_evaled_at = None
@@ -420,19 +460,39 @@ def main(
     if load_ckpt_path is not None and not resume_path.exists():
         _, ckpt_path = resolve_checkpoint(load_ckpt_path)
         ckpt_sd = load_model(ckpt_path)
+        allowed_missing: set[str] = set()
         if num_classes is not None:
-            allowed_missing = {
+            allowed_missing |= {
                 "dec_dict.multiclass.weight",
                 "dec_dict.multiclass.bias",
                 "enc_dict.multiclass.weight",
             }
+        if loss_fn == "quantile":
+            allowed_missing |= {
+                "quantile_delta.weight",
+                "quantile_delta.bias",
+            }
+        if use_rel_time_emb:
+            allowed_missing |= {
+                "rel_time_enc.0.weight",
+                "rel_time_enc.0.bias",
+                "rel_time_enc.2.weight",
+            }
+        if use_degree_features:
+            allowed_missing |= {
+                "degree_enc.0.weight",
+                "degree_enc.0.bias",
+                "degree_enc.2.weight",
+            }
+        if allowed_missing:
             incompat = raw_net.load_state_dict(ckpt_sd, strict=False)
             bad_missing = set(incompat.missing_keys) - allowed_missing
             assert not bad_missing and not incompat.unexpected_keys, (
                 f"checkpoint mismatch: missing={incompat.missing_keys}, unexpected={incompat.unexpected_keys}"
             )
             if (
-                "dec_dict.multiclass.weight" in incompat.missing_keys
+                num_classes is not None
+                and "dec_dict.multiclass.weight" in incompat.missing_keys
                 and ckpt_sd.get("dec_dict.text.weight") is not None
                 and float(ckpt_sd["dec_dict.text.weight"].abs().max()) == 0.0
             ):
@@ -496,6 +556,8 @@ def main(
         improved_at = ck.get("improved_at", start_step)
         if ck.get("per_cfg") is not None:
             per_cfg = ck["per_cfg"]
+        if ck.get("val_hist") is not None:
+            val_hist = ck["val_hist"]
         if is_main:
             log(
                 resumed_from=resume_path,
@@ -530,6 +592,10 @@ def main(
         vector_db_path=vector_db_path,
         db_cutoff=db_cutoff,
         max_f2p_nbrs=max_f2p_nbrs,
+        p2f_latest=p2f_latest,
+        p2f_stratify=p2f_stratify,
+        p2f_detail_dfs=p2f_detail_dfs,
+        emit_p2f_stats=use_degree_features,
     )
     total_items = total_steps * total_bs
     stream_items = train_ds.num_items
@@ -639,6 +705,10 @@ def main(
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=False,
+            p2f_latest=p2f_latest,
+            p2f_stratify=p2f_stratify,
+            p2f_detail_dfs=p2f_detail_dfs,
+            emit_p2f_stats=use_degree_features,
             global_rank=rank,
             local_rank=local_rank,
             world_size=world_size,
@@ -670,6 +740,10 @@ def main(
         }
         if num_classes is not None:
             model_cfg["num_classes"] = num_classes
+        if use_rel_time_emb:
+            model_cfg["use_rel_time_emb"] = True
+        if use_degree_features:
+            model_cfg["use_degree_features"] = True
         (out_dir / "config.json").write_text(
             json.dumps(
                 {
@@ -700,6 +774,7 @@ def main(
                         "evaled_at": evaled_at,
                         "improved_at": improved_at,
                         "per_cfg": per_cfg,
+                        "val_hist": val_hist,
                     },
                     f,
                 )
@@ -812,10 +887,11 @@ def main(
                     prev = per_cfg[tt].get(cfg_key)
                     if prev is None or better(x, prev) == x:
                         per_cfg[tt][cfg_key] = x
-                        improved = True
                 if not seen:
                     continue
                 v = better(seen)
+                if kind == ("swa" if swa is not None else "live"):
+                    val_hist[tt].append(float(v))
                 cur = best[tt][kind]
                 if cur is None or better(v, cur["value"]) == v:
                     best[tt][kind] = {
@@ -824,6 +900,7 @@ def main(
                         "value": v,
                         "metric": metric,
                     }
+                    improved = True
         return improved
 
     def run_eval(step):
@@ -870,7 +947,38 @@ def main(
             n.train()
         if early_stop_after_steps is None:
             return False
-        stop_early = is_main and step - improved_at >= early_stop_after_steps
+        eff_pat = max(
+            early_stop_after_steps,
+            round(early_stop_patience_mult * improved_at),
+        )
+        if early_stop_max_steps is not None:
+            eff_pat = min(early_stop_max_steps, eff_pat)
+        stop_early = is_main and step - improved_at >= eff_pat
+        if (
+            stop_early
+            and early_stop_trend_guard
+            and (
+                early_stop_max_steps is None
+                or step - improved_at < early_stop_max_steps
+            )
+        ):
+            still_trending = False
+            for tt, _, better in BEST_METRICS:
+                h = val_hist[tt]
+                if len(h) >= 6:
+                    recent = better(h[-3:])
+                    prev = better(h[-6:-3])
+                    if (better is min and recent < prev * 0.995) or (
+                        better is max and recent > prev + 0.05
+                    ):
+                        still_trending = True
+            if still_trending:
+                stop_early = False
+                log(
+                    trend_guard_extended=step,
+                    improved_at=improved_at,
+                    patience=eff_pat,
+                )
         if ddp:
             flag = torch.tensor([1.0 if stop_early else 0.0], device=device)
             dist.broadcast(flag, src=0)
@@ -879,7 +987,7 @@ def main(
             log(
                 early_stop_at_step=step,
                 last_improved_at=improved_at,
-                patience=early_stop_after_steps,
+                patience=eff_pat,
             )
         return stop_early
 
@@ -920,9 +1028,14 @@ def main(
                         fmt_bytes(torch.cuda.max_memory_allocated()) if is_cuda else "-"
                     ),
                 )
+        early_eval_set = set(early_eval_steps)
         measure_mem = is_cuda
         while step < total_steps:
-            if eval_freq and step % eval_freq == 0 and step != evaled_at:
+            if (
+                eval_freq
+                and (step % eval_freq == 0 or step in early_eval_set)
+                and step != evaled_at
+            ):
                 stop_early = run_eval(step)
                 evaled_at = step
                 checkpoint(step)

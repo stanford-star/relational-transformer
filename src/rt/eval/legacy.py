@@ -52,7 +52,7 @@ def run(
             embedder=LEGACY_EMBEDDER,
             d_text=384,
             device=device,
-            ctx_size=ctx_size,
+            ctx_size_list=[ctx_size],
             local_ctx_size=local_ctx_size,
             bfs_width=bfs_width,
             prefer_latest=prefer_latest,
@@ -69,6 +69,10 @@ def run(
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=False,
+            p2f_latest=False,
+            p2f_stratify=False,
+            p2f_detail_dfs=False,
+            emit_p2f_stats=False,
             legacy_boolean=True,
         ) as ev:
             for _task, _ctx, labels, preds_by_prefix, _nl, node_idxs in ev.evaluate_raw(

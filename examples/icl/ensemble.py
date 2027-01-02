@@ -57,6 +57,9 @@ def jobs(
                         "mmap_populate": True,
                         "db_cutoff": None,
                         "max_f2p_nbrs": 5,
+                        "p2f_latest": False,
+                        "p2f_stratify": False,
+                        "p2f_detail_dfs": False,
                         "ckpt": ckpt,
                     },
                 )

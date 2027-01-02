@@ -161,6 +161,10 @@ def _get_or_build_dataset(
         db_cutoff=None,
         max_f2p_nbrs=5,
         allow_missing_targets=False,
+        p2f_latest=False,
+        p2f_stratify=False,
+        p2f_detail_dfs=False,
+        emit_p2f_stats=False,
     )
 
     with _DATASET_CACHE_LOCK:

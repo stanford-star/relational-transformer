@@ -1,3 +1,4 @@
+import math
 import os
 from functools import partial
 
@@ -216,6 +217,67 @@ def _kv_sizes(node_idxs, f2p_nbr_idxs, col_name_idxs, table_name_idxs, is_paddin
 
 
 SEM_TYPE_NAMES = ["number", "text", "datetime"]
+QUANTILE_LEVELS = (
+    0.01,
+    0.05,
+    0.10,
+    0.15,
+    0.20,
+    0.25,
+    0.30,
+    0.35,
+    0.40,
+    0.45,
+    0.50,
+    0.55,
+    0.60,
+    0.65,
+    0.70,
+    0.75,
+    0.80,
+    0.85,
+    0.90,
+    0.95,
+    0.99,
+)
+
+
+def _rel_time_features(timestamps, is_targets, is_padding):
+    none = torch.iinfo(timestamps.dtype).min
+    own = (timestamps != none) & ~is_padding
+    tgt_ts = torch.where(is_targets & own, timestamps, none).amax(1, keepdim=True)
+    valid = own & (tgt_ts != none)
+    ts_i64 = torch.where(
+        own, timestamps.to(torch.int64), torch.zeros_like(timestamps, dtype=torch.int64)
+    )
+    tgt_i64 = torch.where(
+        tgt_ts != none,
+        tgt_ts.to(torch.int64),
+        torch.zeros_like(tgt_ts, dtype=torch.int64),
+    )
+    age = torch.where(
+        valid,
+        (tgt_i64 - ts_i64).to(torch.float32),
+        torch.zeros_like(timestamps, dtype=torch.float32),
+    )
+    sign = torch.sign(age)
+    abs_age = age.abs()
+    log_scales = [
+        sign * torch.log1p(abs_age / s) for s in (60.0, 3600.0, 86400.0, 30.0 * 86400.0)
+    ]
+    age_cyc = []
+    for p in (3600.0, 86400.0, 7.0 * 86400.0, 365.25 * 86400.0):
+        ang = (age / p) * (2.0 * math.pi)
+        age_cyc.append(torch.sin(ang) * valid.float())
+        age_cyc.append(torch.cos(ang) * valid.float())
+    wall_cyc = []
+    for p_i in (86400, 7 * 86400, 31557600):
+        rem = torch.remainder(ts_i64, p_i).to(torch.float32) * (
+            2.0 * math.pi / float(p_i)
+        )
+        wall_cyc.append(torch.sin(rem) * own.float())
+        wall_cyc.append(torch.cos(rem) * own.float())
+    return torch.stack([*log_scales, valid.float(), *age_cyc, *wall_cyc], dim=-1)
 
 
 class RelationalTransformer(nn.Module):
@@ -230,11 +292,13 @@ class RelationalTransformer(nn.Module):
         materialize_attn_masks,
         loss_fn="huber",
         num_classes=None,
+        use_rel_time_emb=False,
+        use_degree_features=False,
     ):
         super().__init__()
-        if loss_fn not in ("huber", "l1", "bce", "ce"):
+        if loss_fn not in ("huber", "l1", "bce", "ce", "quantile"):
             raise ValueError(
-                f"unknown loss_fn {loss_fn!r}; expected 'huber', 'l1', 'bce' or 'ce'"
+                f"unknown loss_fn {loss_fn!r}; expected 'huber', 'l1', 'bce', 'ce' or 'quantile'"
             )
         if loss_fn == "ce" and (num_classes is None or num_classes < 2):
             raise ValueError(
@@ -243,6 +307,8 @@ class RelationalTransformer(nn.Module):
         self.materialize_attn_masks = materialize_attn_masks
         self.loss_fn = loss_fn
         self.num_classes = None if num_classes is None else int(num_classes)
+        self.use_rel_time_emb = bool(use_rel_time_emb)
+        self.use_degree_features = bool(use_degree_features)
         self.enc_dict = nn.ModuleDict(
             {
                 "number": nn.Linear(1, d_model, bias=True),
@@ -285,6 +351,33 @@ class RelationalTransformer(nn.Module):
             nn.init.zeros_(module.weight)
             nn.init.zeros_(module.bias)
 
+        if self.use_rel_time_emb:
+            self.rel_time_enc = nn.Sequential(
+                nn.Linear(19, 64),
+                nn.SiLU(),
+                nn.Linear(64, d_model, bias=False),
+            )
+            nn.init.zeros_(self.rel_time_enc[2].weight)
+        else:
+            self.rel_time_enc = None
+
+        if self.use_degree_features:
+            self.degree_enc = nn.Sequential(
+                nn.Linear(8, 64),
+                nn.SiLU(),
+                nn.Linear(64, d_model, bias=False),
+            )
+            nn.init.zeros_(self.degree_enc[2].weight)
+        else:
+            self.degree_enc = None
+
+        if self.loss_fn == "quantile":
+            self.quantile_delta = nn.Linear(d_model, len(QUANTILE_LEVELS), bias=True)
+            nn.init.zeros_(self.quantile_delta.weight)
+            nn.init.zeros_(self.quantile_delta.bias)
+        else:
+            self.quantile_delta = None
+
         if compile:
             self.forward = torch.compile(self.forward, dynamic=False)
 
@@ -321,6 +414,8 @@ class RelationalTransformer(nn.Module):
             ),
             loss_fn=m.get("loss_fn", "huber"),
             num_classes=m.get("num_classes"),
+            use_rel_time_emb=m.get("use_rel_time_emb", False),
+            use_degree_features=m.get("use_degree_features", False),
         )
         model.load_state_dict(state_dict)
         model.config = config
@@ -449,15 +544,56 @@ class RelationalTransformer(nn.Module):
         )
 
         for i, t in enumerate(SEM_TYPE_NAMES):
-            t_values = type_values[t]
+            if t == "datetime" and "datetime_values_f32" in batch:
+                dt_f32 = batch["datetime_values_f32"].gather(1, si)
+                enc = self.enc_dict[t]
+                enc_out = F.linear(
+                    dt_f32.float(), enc.weight.float(), enc.bias.float()
+                ).to(x.dtype)
+            else:
+                enc_out = self.enc_dict[t](type_values[t])
             x = x + (
-                self.norm_dict[t](self.enc_dict[t](t_values))
+                self.norm_dict[t](enc_out)
                 * ((sem_types == i) & ~is_targets & ~is_padding)[..., None]
             )
             x = x + (
                 self.mask_embs[t]
                 * ((sem_types == i) & is_targets & ~is_padding)[..., None]
             )
+
+        if self.rel_time_enc is not None:
+            ts_src = (
+                batch["timestamps_i64"]
+                if "timestamps_i64" in batch
+                else batch["timestamps"]
+            )
+            sorted_ts = ts_src.gather(1, sort_idxs)
+            rt_feats = _rel_time_features(sorted_ts, is_targets.bool(), is_padding)
+            rt_h = F.linear(
+                rt_feats,
+                self.rel_time_enc[0].weight.float(),
+                self.rel_time_enc[0].bias.float(),
+            )
+            rt_h = F.silu(rt_h)
+            rt_emb = F.linear(rt_h, self.rel_time_enc[2].weight.float()).to(x.dtype)
+            x = x + rt_emb * (~is_padding)[..., None]
+
+        if self.degree_enc is not None:
+            assert "p2f_stats" in batch, (
+                "use_degree_features=True requires 'p2f_stats' in batch "
+                "(pass emit_p2f_stats=True to Sampler/Evaluator)"
+            )
+            p2f_st = batch["p2f_stats"].gather(
+                1, si.expand(-1, -1, batch["p2f_stats"].shape[-1])
+            )
+            deg_h = F.linear(
+                p2f_st.float(),
+                self.degree_enc[0].weight.float(),
+                self.degree_enc[0].bias.float(),
+            )
+            deg_h = F.silu(deg_h)
+            deg_emb = F.linear(deg_h, self.degree_enc[2].weight.float()).to(x.dtype)
+            x = x + deg_emb * (~is_padding)[..., None]
 
         if self.num_classes is not None:
             has_target = is_targets.any(dim=1, keepdim=True)
@@ -493,12 +629,13 @@ class RelationalTransformer(nn.Module):
         B, _S, _ = x.shape
         masks = is_targets.bool()
 
-        loss_per_seq = x.new_zeros(B)
+        loss_per_seq = x.new_zeros(B, dtype=torch.float32)
         sem_type_names = SEM_TYPE_NAMES
         sem_type_losses = {}
 
         if self.loss_fn == "ce":
-            logits = self.dec_dict["multiclass"](x)
+            dec_mc = self.dec_dict["multiclass"]
+            logits = F.linear(x.float(), dec_mc.weight.float(), dec_mc.bias.float())
             valid_mclf = (
                 masks
                 & same_target
@@ -508,7 +645,7 @@ class RelationalTransformer(nn.Module):
             )
             ce_targets = class_value_idxs.long().masked_fill(~valid_mclf, -100)
             loss_ce = F.cross_entropy(
-                logits.float().reshape(-1, self.num_classes),
+                logits.reshape(-1, self.num_classes),
                 ce_targets.reshape(-1),
                 ignore_index=-100,
                 reduction="none",
@@ -517,7 +654,7 @@ class RelationalTransformer(nn.Module):
             sem_type_losses["multiclass"] = (
                 loss_ce * valid_mclf
             ).sum() / n_tokens.clamp(min=1)
-            loss_per_seq = loss_per_seq.float() + (loss_ce * valid_mclf).sum(dim=1)
+            loss_per_seq = loss_per_seq + (loss_ce * valid_mclf).sum(dim=1)
             yhat_out["multiclass"] = logits
             unused = x.new_zeros(())
             for name, mod in self.dec_dict.items():
@@ -529,18 +666,39 @@ class RelationalTransformer(nn.Module):
             loss_out = loss_per_seq.mean() + unused.float()
             return loss_out, yhat_out, sem_type_losses, is_targets
 
+        x_f = x.float()
         for i, t in enumerate(sem_type_names):
-            yhat = self.dec_dict[t](x)
-            y = type_values[t]
+            dec = self.dec_dict[t]
+            y_calc = type_values[t].float()
             sem_type_mask = (sem_types == i) & masks
 
+            if t == "number" and self.quantile_delta is not None:
+                base = F.linear(x_f, dec.weight.float(), dec.bias.float())
+                qd = self.quantile_delta
+                q_pred = base + F.linear(x_f, qd.weight.float(), qd.bias.float())
+                levels = torch.tensor(
+                    QUANTILE_LEVELS, device=x.device, dtype=torch.float32
+                )
+                err = y_calc - q_pred
+                loss_t = torch.maximum(levels * err, (levels - 1.0) * err).mean(-1)
+                n_tokens = sem_type_mask.sum()
+                sem_type_losses[t] = (loss_t * sem_type_mask).sum() / n_tokens.clamp(
+                    min=1
+                )
+                loss_per_seq = loss_per_seq + (loss_t * sem_type_mask).sum(dim=1)
+                mid = len(QUANTILE_LEVELS) // 2
+                yhat_out[t] = q_pred[..., mid : mid + 1]
+                continue
+
+            yhat = F.linear(x_f, dec.weight.float(), dec.bias.float())
+
             if self.loss_fn == "huber":
-                loss_t = F.huber_loss(yhat, y, reduction="none").mean(-1)
-            elif self.loss_fn == "l1":
-                loss_t = F.l1_loss(yhat, y, reduction="none").mean(-1)
+                loss_t = F.huber_loss(yhat, y_calc, reduction="none").mean(-1)
+            elif self.loss_fn in ("l1", "quantile"):
+                loss_t = F.l1_loss(yhat, y_calc, reduction="none").mean(-1)
             else:
-                lab = (y > 0).to(yhat.dtype)
-                w = (y != 0).to(yhat.dtype)
+                lab = (y_calc > 0).to(yhat.dtype)
+                w = (y_calc != 0).to(yhat.dtype)
                 bce = F.binary_cross_entropy_with_logits(yhat, lab, reduction="none")
                 loss_t = (bce * w).sum(-1) / w.sum(-1).clamp(min=1)
 

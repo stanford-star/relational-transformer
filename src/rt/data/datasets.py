@@ -105,6 +105,10 @@ def process_batch(tup, d_text, max_f2p_nbrs: int):
     out["f2p_nbr_idxs"] = out["f2p_nbr_idxs"].view(-1, seq_len, max_f2p_nbrs)
     out["number_values"] = out["number_values"].view(-1, seq_len, 1)
     out["datetime_values"] = out["datetime_values"].view(-1, seq_len, 1)
+    out["datetime_values_f32"] = out["datetime_values_f32"].view(-1, seq_len, 1)
+    out["timestamps_i64"] = out["timestamps_i64"].view(-1, seq_len)
+    if "p2f_stats" in out:
+        out["p2f_stats"] = out["p2f_stats"].view(-1, seq_len, 8)
     out["text_values"] = out["text_values"].view(-1, seq_len, d_text)
     out["col_name_values"] = out["col_name_values"].view(-1, seq_len, d_text)
 
@@ -139,6 +143,10 @@ class RustlerDataset:
         db_cutoff: str | int | None,
         max_f2p_nbrs: int,
         allow_missing_targets: bool,
+        p2f_latest: bool,
+        p2f_stratify: bool,
+        p2f_detail_dfs: bool,
+        emit_p2f_stats: bool,
     ):
         pre_dir = resolve_pre_dir(pre_dir)
         if vector_db_path is not None:
@@ -243,6 +251,10 @@ class RustlerDataset:
             vector_db_path=vector_db_path,
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=allow_missing_targets,
+            p2f_latest=p2f_latest,
+            p2f_stratify=p2f_stratify,
+            p2f_detail_dfs=p2f_detail_dfs,
+            emit_p2f_stats=emit_p2f_stats,
         )
         self.num_items = self.sampler.num_items
 
@@ -281,6 +293,10 @@ class TrainDataset(RustlerDataset, IterableDataset):
         vector_db_path: str | None,
         db_cutoff: str | int | None,
         max_f2p_nbrs: int,
+        p2f_latest: bool,
+        p2f_stratify: bool,
+        p2f_detail_dfs: bool,
+        emit_p2f_stats: bool,
         start_step: int = 0,
     ):
         RustlerDataset.__init__(
@@ -310,6 +326,10 @@ class TrainDataset(RustlerDataset, IterableDataset):
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=False,
+            p2f_latest=p2f_latest,
+            p2f_stratify=p2f_stratify,
+            p2f_detail_dfs=p2f_detail_dfs,
+            emit_p2f_stats=emit_p2f_stats,
         )
         self.train_ctx_size_list = train_ctx_size_list
         self.seed = random.Random(seed).getrandbits(64)

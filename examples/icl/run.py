@@ -29,6 +29,9 @@ def main(
     mmap_populate: bool,
     db_cutoff: str | int | None,
     max_f2p_nbrs: int,
+    p2f_latest: bool,
+    p2f_stratify: bool,
+    p2f_detail_dfs: bool,
     ckpt: str,
 ) -> None:
     out = Path(out_dir).expanduser()
@@ -85,6 +88,10 @@ def main(
             db_cutoff=db_cutoff,
             max_f2p_nbrs=max_f2p_nbrs,
             allow_missing_targets=False,
+            p2f_latest=p2f_latest,
+            p2f_stratify=p2f_stratify,
+            p2f_detail_dfs=p2f_detail_dfs,
+            emit_p2f_stats=model.use_degree_features,
         ) as ev:
             for seed in range(start, n_seeds):
                 ev.set_context(
