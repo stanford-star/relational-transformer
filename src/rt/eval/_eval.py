@@ -369,6 +369,8 @@ def run_and_report(
         [(model, "")], [ctx_size], with_node_idxs=True
     ):
         preds = preds_by_prefix[""]
+        if task.task_type == "mclf":
+            preds = softmax(preds)
         mname, mval, n, align, _ = _emit_and_score(
             csv_out_dir,
             task,

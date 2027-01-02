@@ -1958,14 +1958,45 @@ def test_base_pre_dir_overlay_matches_full_preprocess(tmp_path: Path) -> None:
 
     base_pre = tmp_path / "base_pre"
     preprocess(str(ds_dir), str(base_pre), source="test", skip_tasks=True)
+    base_db_dir = base_pre / "ov"
     ov_pre = tmp_path / "ov_pre"
-    preprocess(
-        str(ds_dir),
-        str(ov_pre),
-        source="test",
-        base_pre_dir=str(base_pre / "ov"),
-    )
+    for p in base_db_dir.iterdir():
+        p.chmod(0o444)
+    base_db_dir.chmod(0o555)
+    try:
+        preprocess(
+            str(ds_dir),
+            str(ov_pre),
+            source="test",
+            base_pre_dir=str(base_db_dir),
+        )
+    finally:
+        base_db_dir.chmod(0o755)
+        for p in base_db_dir.iterdir():
+            p.chmod(0o644)
     _write_fake_embeddings(ov_pre / "ov")
+
+    ac_ds = tmp_path / "ac_ds"
+    (ac_ds / "tasks" / "ac_task").mkdir(parents=True)
+    (ac_ds / "manifest.yaml").write_text((ds_dir / "manifest.yaml").read_text())
+    (ac_ds / "tasks" / "ac_task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "ac_task",
+                "kind": "autocomplete",
+                "task_type": "regression",
+                "entity_table": "items",
+                "target_col": "x",
+            }
+        )
+    )
+    with pytest.raises(BaseException, match="base_pre_dir is not supported"):
+        preprocess(
+            str(ac_ds),
+            str(tmp_path / "ac_out"),
+            source="test",
+            base_pre_dir=str(base_db_dir),
+        )
 
     full_meta = json.loads((full_pre / "ov" / "meta.json").read_text())
     ov_meta = json.loads((ov_pre / "ov" / "meta.json").read_text())
@@ -2298,13 +2329,143 @@ def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> Non
         out_root=str(out_root),
         max_seconds=None,
     )
+    from rt.eval._eval import run_and_report
+    from rt.eval.metrics import softmax
+    from rt.eval.relbench import _emit_and_score
+
     assert (
         out_root / "no-wandb-entity" / "p" / "mc_r2" / "latest_swa.safetensors"
     ).is_file()
 
-    mname, ll = metric_for(
-        "mclf",
-        np.array([0, 1, 2]),
-        np.array([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]),
+    with pytest.raises(AssertionError, match="mask_prob_max=0.0"):
+        train_main(
+            embedder="all-MiniLM-L12-v2",
+            d_text=384,
+            num_blocks=0,
+            d_model=32,
+            num_heads=2,
+            d_ff=64,
+            compile=False,
+            materialize_attn_masks=True,
+            loss_fn="ce",
+            load_ckpt_path=str(base_ckpt_dir),
+            delta_base_path=None,
+            db_task_list=[("mc", "task")],
+            train_splits=["train"],
+            pre_dir=str(pre_dir),
+            stage_dir=None,
+            tokens_per_gpu=64,
+            num_workers=0,
+            prefetch_factor=2,
+            ctx_size_list=[32],
+            local_ctx_size_list=[32],
+            bfs_width_list=[16],
+            prefer_latest_list=[False],
+            num_walks=10,
+            walk_length=3,
+            mask_prob_max=0.1,
+            items_per_task=100,
+            delta_finetune=True,
+            optimizer="adamw",
+            lr=1e-3,
+            wd=0.1,
+            lr_warmup_steps=0,
+            lr_decay_steps=0,
+            grad_norm_max=1.0,
+            total_bs=2,
+            total_steps=1,
+            early_stop_after_steps=None,
+            can_select_init_model=False,
+            swa_momentum=0.9,
+            seed=0,
+            mmap_populate=False,
+            timeout_per_item=30.0,
+            eval_freq=None,
+            keep_all_ckpts=False,
+            vector_db_path=None,
+            db_cutoff=None,
+            max_f2p_nbrs=1,
+            eval_live=False,
+            resume_save_mins=60.0,
+            eval_splits=[],
+            eval_db_task_list=[("mc", "task")],
+            eval_pre_dir=str(pre_dir),
+            eval_tokens_per_gpu=64,
+            eval_num_workers=0,
+            eval_prefetch_factor=2,
+            eval_num_walks=10,
+            eval_walk_length=3,
+            eval_items_per_task=3,
+            eval_ctx_size_list=[32],
+            eval_mmap_populate=False,
+            eval_shuffle_seed=0,
+            eval_context_seed=0,
+            eval_ensemble_size=1,
+            eval_vector_db_path=None,
+            eval_lcs_bw_pl_grid=[(32, 16, False)],
+            eval_ctx_lcs_bw_pl_grid=None,
+            run_id="mc_bad_mask",
+            targets={},
+            project="p",
+            wandb_entity=None,
+            run_name="mc_bad_mask",
+            wandb_disabled=True,
+            out_root=str(out_root),
+            max_seconds=None,
+        )
+
+    ambiguous_logits = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    y_amb = np.array([2, 0, 1])
+    mname_p, ll_prob = metric_for("mclf", y_amb, ambiguous_logits)
+    mname_s, ll_soft = metric_for("mclf", y_amb, softmax(ambiguous_logits))
+    assert mname_p == "log_loss" and ll_prob < 1e-10
+    assert mname_s == "log_loss" and abs(ll_soft - 0.5514447) < 1e-4
+
+    val_task = tasks[1]
+    with pytest.raises(NotImplementedError, match="multiclass not supported"):
+        _emit_and_score(
+            None,
+            val_task,
+            str(pre_dir),
+            "all-MiniLM-L12-v2",
+            y_amb,
+            softmax(ambiguous_logits),
+            np.array([0, 1, 2]),
+        )
+
+    class _StubEval:
+        allow_missing_targets = False
+        global_rank = 0
+
+        def evaluate_raw(self, _nets, _ctxs, with_node_idxs=False):
+            assert with_node_idxs
+            yield (
+                val_task,
+                32,
+                y_amb,
+                {"": ambiguous_logits},
+                np.zeros(3),
+                np.array([0, 1, 2]),
+            )
+
+    seen_preds = []
+    import rt.eval._eval as eval_mod
+
+    orig_emit = eval_mod._emit_and_score
+    eval_mod._emit_and_score = lambda _c, _t, _p, _e, _l, pr, _n: (
+        seen_preds.append(pr) or ("log_loss", 0.55, 3, "ok", None)
     )
-    assert mname == "log_loss" and 0.0 < ll < 0.5
+    try:
+        run_and_report(
+            None,
+            [val_task],
+            str(pre_dir),
+            ctx_size=32,
+            csv_out_dir=None,
+            evaluator=_StubEval(),
+            embedder="all-MiniLM-L12-v2",
+        )
+    finally:
+        eval_mod._emit_and_score = orig_emit
+    assert len(seen_preds) == 1
+    np.testing.assert_allclose(seen_preds[0], softmax(ambiguous_logits), atol=1e-6)

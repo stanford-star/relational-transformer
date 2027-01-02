@@ -13,14 +13,7 @@ def metric_for(task_type: str, labels, preds) -> tuple[str, float]:
     if task_type == "reg":
         return "mae", float(M.mean_absolute_error(labels, preds))
     if task_type == "mclf":
-        p = np.asarray(preds, dtype=np.float64)
-        if (
-            p.min() < -1e-5
-            or p.max() > 1.0 + 1e-5
-            or np.abs(p.sum(axis=-1) - 1.0).max() > 1e-3
-        ):
-            p = softmax(p)
-        p = np.clip(p, 0.0, 1.0)
+        p = np.clip(np.asarray(preds, dtype=np.float64), 0.0, 1.0)
         y = np.asarray(labels, dtype=np.int64)
         valid = (y >= 0) & (y < p.shape[1])
         return "log_loss", float(

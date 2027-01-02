@@ -45,6 +45,10 @@ def _emit_and_score(
     preds,
     node_idxs,
 ):
+    if task.task_type == "mclf":
+        raise NotImplementedError(
+            "multiclass not supported in relbench submission scoring"
+        )
     meta = read_meta(pre_dir, task.db_name)
     source = meta.get("source")
     if not source:

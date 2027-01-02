@@ -44,7 +44,7 @@ def main(
     from rt.data import get_tasks
     from rt.eval import build_evaluator
     from rt.eval._eval import member_context_seed
-    from rt.eval.metrics import metric_for
+    from rt.eval.metrics import metric_for, softmax
     from rt.model import load_rt_model
 
     (task,) = get_tasks(pre_dir, [(db, table)], (split,))
@@ -97,6 +97,8 @@ def main(
                     ev.evaluate_raw([(model, "")], [ctx_size], with_node_idxs=True)
                 )
                 p = preds_by_prefix[""].astype(np.float64)
+                if task.task_type == "mclf":
+                    p = softmax(p)
                 if sum_preds is None:
                     sum_preds, labels0, nodes0 = np.zeros_like(p), labels, node_idxs
                 assert np.array_equal(nodes0, node_idxs) and np.array_equal(
@@ -128,7 +130,7 @@ def main(
         "db": db,
         "table": table,
         "task_type": task.task_type,
-        "metric": "roc_auc" if task.task_type == "clf" else "mae",
+        "metric": {"clf": "roc_auc", "reg": "mae", "mclf": "log_loss"}[task.task_type],
         "curve": curve,
         "config": {
             "ctx_size": ctx_size,

@@ -11,7 +11,7 @@ use rand::rngs::StdRng;
 use rkyv::rancor::Error;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -658,6 +658,11 @@ pub fn main(cli: Cli) {
                 continue;
             }
             let task_name = task_dir.file_name().unwrap().to_str().unwrap().to_string();
+            assert!(
+                !(base_pre.is_some() && tm.kind.as_deref() == Some("autocomplete")),
+                "base_pre_dir is not supported for autocomplete task {}",
+                task_name
+            );
             if tm.label_time_col.is_some() {
                 label_time_tables.insert(task_name.clone());
             }
@@ -1547,12 +1552,12 @@ pub fn main(cli: Cli) {
     let nodes_out_path = format!("{}/nodes.rkyv", pre_path);
     let mut offsets: Vec<i64>;
     let mut writer = if let Some(ref bp) = base_pre {
-        fs::copy(bp.dir.join("nodes.rkyv"), &nodes_out_path).unwrap();
         offsets = bp.offsets.clone();
-        let mut f = OpenOptions::new().append(true).open(&nodes_out_path).unwrap();
-        let pos = f.seek(std::io::SeekFrom::End(0)).unwrap() as i64;
-        assert_eq!(pos, *offsets.last().unwrap());
-        BufWriter::new(f)
+        let mut src = BufReader::new(fs::File::open(bp.dir.join("nodes.rkyv")).unwrap());
+        let mut w = BufWriter::new(fs::File::create(&nodes_out_path).unwrap());
+        let copied = std::io::copy(&mut src, &mut w).unwrap() as i64;
+        assert_eq!(copied, *offsets.last().unwrap());
+        w
     } else {
         offsets = vec![0];
         BufWriter::new(fs::File::create(&nodes_out_path).unwrap())

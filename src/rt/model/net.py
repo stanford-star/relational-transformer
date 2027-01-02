@@ -500,7 +500,11 @@ class RelationalTransformer(nn.Module):
         if self.loss_fn == "ce":
             logits = self.dec_dict["multiclass"](x)
             valid_mclf = (
-                masks & (class_value_idxs >= 0) & (class_value_idxs < self.num_classes)
+                masks
+                & same_target
+                & (sem_types == 1)
+                & (class_value_idxs >= 0)
+                & (class_value_idxs < self.num_classes)
             )
             ce_targets = class_value_idxs.long().masked_fill(~valid_mclf, -100)
             loss_ce = F.cross_entropy(

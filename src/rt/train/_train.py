@@ -286,11 +286,13 @@ def main(
     train_tasks = get_tasks(pre_dir, db_task_list, tuple(train_splits))
     num_classes = None
     if loss_fn == "ce":
-        mclf_counts = {
-            t.num_classes
-            for t in train_tasks
-            if t.task_type == "mclf" and t.num_classes is not None
-        }
+        assert mask_prob_max == 0.0, (
+            f"loss_fn='ce' requires mask_prob_max=0.0, got {mask_prob_max}"
+        )
+        assert train_tasks and all(
+            t.task_type == "mclf" and t.num_classes is not None for t in train_tasks
+        ), f"loss_fn='ce' requires only multiclass train tasks, got {train_tasks}"
+        mclf_counts = {t.num_classes for t in train_tasks}
         assert len(mclf_counts) == 1, (
             f"loss_fn='ce' requires multiclass train tasks with a single class count, got {mclf_counts}"
         )

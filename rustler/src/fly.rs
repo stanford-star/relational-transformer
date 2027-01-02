@@ -72,7 +72,7 @@ struct DatasetCacheKey {
     vector_db_tables: Vec<String>,
     vector_db_stamps: Vec<(Option<FileStamp>, Option<FileStamp>)>,
     meta_bytes: Option<Vec<u8>>,
-    file_stamps: [Option<FileStamp>; 8],
+    file_stamps: [Option<FileStamp>; 9],
 }
 
 fn dataset_cache() -> &'static Mutex<HashMap<DatasetCacheKey, Weak<Dataset>>> {
@@ -382,7 +382,7 @@ struct Dataset {
     node_seeds_mmap: Option<Mmap>,
     label_time_tables: HashSet<String>,
     explicit_lt_table_name_idxs: Vec<i32>,
-    mclf_tables: HashSet<String>,
+    mclf_targets: HashSet<(String, i32)>,
     meta_max_f2p_nbrs: Option<usize>,
     mmap_populated: bool,
 
@@ -860,11 +860,12 @@ impl Sampler {
                         && (range_start..range_end)
                             .map(|idx| dataset.node_vis_us(idx).unwrap_or(i64::MIN))
                             .is_sorted();
-                    let mut target_sem_type = if dataset.mclf_tables.contains(&table) {
-                        SemType::Text as i32
-                    } else {
-                        SemType::Number as i32
-                    };
+                    let mut target_sem_type =
+                        if dataset.mclf_targets.contains(&(table.clone(), target_col)) {
+                            SemType::Text as i32
+                        } else {
+                            SemType::Number as i32
+                        };
                     for nidx in range_start..range_end {
                         let node = get_node(dataset, nidx);
                         if let Some(pos) = node
@@ -1056,6 +1057,7 @@ impl Sampler {
             file_stamp(&pre_path_buf.join("offsets.rkyv")),
             file_stamp(&pre_path_buf.join("p2f_adj.rkyv")),
             file_stamp(&pre_path_buf.join("table_info.json")),
+            file_stamp(&pre_path_buf.join("column_index.json")),
             file_stamp(&pre_path_buf.join(&text_name)),
             file_stamp(&pre_path_buf.join("timestamps_us.bin")),
             file_stamp(&pre_path_buf.join("label_times_us.bin")),
@@ -1239,7 +1241,11 @@ impl Sampler {
             entries
         });
 
-        let mut mclf_tables: HashSet<String> = HashSet::new();
+        let col_index: HashMap<String, i32> = fs::File::open(format!("{}/column_index.json", pre_path))
+            .ok()
+            .and_then(|f| serde_json::from_reader(BufReader::new(f)).ok())
+            .unwrap_or_default();
+        let mut mclf_targets: HashSet<(String, i32)> = HashSet::new();
         if let Some(tasks) = meta_json
             .as_ref()
             .and_then(|m| m.get("tasks"))
@@ -1247,14 +1253,18 @@ impl Sampler {
         {
             for t in tasks {
                 if t.get("task_type").and_then(|v| v.as_str()) == Some("multiclass_classification")
+                    && let Some(tc) = t.get("target_col").and_then(|v| v.as_str())
                 {
-                    if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
-                        mclf_tables.insert(name.to_string());
+                    if let Some(name) = t.get("name").and_then(|v| v.as_str())
+                        && let Some(&cidx) = col_index.get(&format!("{tc} of {name}"))
+                    {
+                        mclf_targets.insert((name.to_string(), cidx));
                     }
                     if t.get("kind").and_then(|v| v.as_str()) == Some("autocomplete")
                         && let Some(et) = t.get("entity_table").and_then(|v| v.as_str())
+                        && let Some(&cidx) = col_index.get(&format!("{tc} of {et}"))
                     {
-                        mclf_tables.insert(et.to_string());
+                        mclf_targets.insert((et.to_string(), cidx));
                     }
                 }
             }
@@ -1271,7 +1281,7 @@ impl Sampler {
             node_seeds_mmap,
             label_time_tables,
             explicit_lt_table_name_idxs,
-            mclf_tables,
+            mclf_targets,
             meta_max_f2p_nbrs,
             mmap_populated: mmap_populate,
             #[cfg(feature = "vecdb")]
