@@ -3242,3 +3242,406 @@ def test_adaptive_patience_bug_fix_early_evals_and_trend_guard(
     assert ck["best"]["clf"]["swa"]["step"] == 0
     assert len(ck["val_hist"]["clf"]) == 3
     assert len(eval_steps) == 3
+
+
+def test_megahub_causal_invariance_with_future_db_rows(tmp_path: Path) -> None:
+    t0 = datetime(2022, 1, 1)
+
+    def build_and_sample(
+        n_past: int, n_future: int, tag: str, *, prefer_latest: bool
+    ) -> tuple[dict[str, np.ndarray], datetime]:
+        query_ts = t0 + timedelta(seconds=n_past + 10)
+        ds_dir = tmp_path / f"ds_{tag}"
+        (ds_dir / "db").mkdir(parents=True)
+        (ds_dir / "tasks" / "task").mkdir(parents=True)
+        pl.DataFrame({"eid": [0], "tag": ["e0"]}).write_parquet(
+            ds_dir / "db" / "entities.parquet"
+        )
+        n_total = n_past + n_future
+        ts_list = [t0 + timedelta(seconds=i) for i in range(n_past)] + [
+            query_ts + timedelta(seconds=i + 1) for i in range(n_future)
+        ]
+        pl.DataFrame(
+            {
+                "evid": list(range(n_total)),
+                "eid": [0] * n_total,
+                "v": [float(i) for i in range(n_total)],
+                "ts": ts_list,
+            }
+        ).write_parquet(ds_dir / "db" / "events.parquet")
+        (ds_dir / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": f"mh_{tag}",
+                    "tables": {
+                        "entities": {"pkey": "eid"},
+                        "events": {
+                            "pkey": "evid",
+                            "time_col": "ts",
+                            "fkeys": {"eid": "entities"},
+                        },
+                    },
+                }
+            )
+        )
+        pl.DataFrame(
+            {"eid": [0], "ts": [query_ts], "y": [1.0], "qseed": [42]}
+        ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+        (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "task",
+                    "kind": "forecast",
+                    "task_type": "regression",
+                    "entity_table": "entities",
+                    "entity_col": "eid",
+                    "target_col": "y",
+                    "time_col": "ts",
+                    "seed_col": "qseed",
+                }
+            )
+        )
+        pre_dir = tmp_path / f"pre_{tag}"
+        preprocess(str(ds_dir), str(pre_dir), source="test")
+        _write_fake_embeddings(pre_dir / f"mh_{tag}")
+        tasks = get_tasks(str(pre_dir), [(f"mh_{tag}", "task")], ("train",))
+        ds = RustlerDataset(
+            tasks=tasks,
+            pre_dir=str(pre_dir),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+            local_ctx_size_list=[256],
+            bfs_width_list=[32],
+            num_walks=0,
+            walk_length=10,
+            prefer_latest_list=[prefer_latest],
+            mask_prob_max=0.0,
+            embedder="all-MiniLM-L12-v2",
+            d_text=384,
+            shuffle_seed=0,
+            context_seed=7,
+            items_per_task=-1,
+            quiet=True,
+            ignore_data_errors=False,
+            mmap_populate=True,
+            legacy_boolean=False,
+            timeout_per_item=30.0,
+            vector_db_path=None,
+            db_cutoff=None,
+            max_f2p_nbrs=1,
+            allow_missing_targets=False,
+            p2f_latest=True,
+            p2f_stratify=True,
+            p2f_detail_dfs=True,
+            emit_p2f_stats=True,
+        )
+        info = json.loads((pre_dir / f"mh_{tag}" / "table_info.json").read_text())
+        node_idx = info["task:Train"]["node_idx_offset"]
+        batch = ds._process_batch(ds.sampler.batch_for_nodes_py([node_idx], 0, 256))
+        out = {
+            k: (v[0].float().numpy() if v.dtype == torch.bfloat16 else v[0].numpy())
+            for k, v in batch.items()
+            if isinstance(v, torch.Tensor)
+        }
+        out["ev_off"] = np.array([info["events:Db"]["node_idx_offset"]])
+        out["task_off"] = np.array([node_idx])
+        return out, query_ts
+
+    for n_past in (500, 18_000):
+        for pl_flag in (True, False):
+            a, qts = build_and_sample(
+                n_past, 0, f"p{n_past}_f0_{int(pl_flag)}", prefer_latest=pl_flag
+            )
+            b, _ = build_and_sample(
+                n_past, 20_000, f"p{n_past}_f20k_{int(pl_flag)}", prefer_latest=pl_flag
+            )
+            valid_a = ~a["is_padding"]
+            valid_b = ~b["is_padding"]
+            np.testing.assert_array_equal(valid_a, valid_b)
+            np.testing.assert_array_equal(
+                a["timestamps_i64"][valid_a], b["timestamps_i64"][valid_b]
+            )
+            np.testing.assert_array_equal(
+                a["p2f_stats"][valid_a], b["p2f_stats"][valid_b]
+            )
+            assert (
+                a["timestamps_i64"][valid_a]
+                <= int((qts - datetime(1970, 1, 1)).total_seconds())
+            ).all()
+            rel_a = np.where(
+                a["node_idxs"] == a["task_off"][0], -1, a["node_idxs"] - a["ev_off"][0]
+            )
+            rel_b = np.where(
+                b["node_idxs"] == b["task_off"][0], -1, b["node_idxs"] - b["ev_off"][0]
+            )
+            np.testing.assert_array_equal(rel_a[valid_a], rel_b[valid_b])
+
+
+def test_p2f_stats_cache_order_determinism_and_trailing_task_hub(
+    tmp_path: Path,
+) -> None:
+    t0 = datetime(2022, 1, 1)
+
+    def make_hub(tag: str, n_db: int, n_task_train: int, n_task_val: int) -> Path:
+        ds_dir = tmp_path / f"ds_{tag}"
+        (ds_dir / "db").mkdir(parents=True)
+        (ds_dir / "tasks" / "task").mkdir(parents=True)
+        pl.DataFrame({"eid": [0], "name": ["hub"]}).write_parquet(
+            ds_dir / "db" / "entities.parquet"
+        )
+        pl.DataFrame(
+            {
+                "evid": list(range(n_db)),
+                "eid": [0] * n_db,
+                "v": [float(i) for i in range(n_db)],
+                "ts": [t0 + timedelta(seconds=i) for i in range(n_db)],
+            }
+        ).write_parquet(ds_dir / "db" / "events.parquet")
+        (ds_dir / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": tag,
+                    "tables": {
+                        "entities": {"pkey": "eid"},
+                        "events": {
+                            "pkey": "evid",
+                            "time_col": "ts",
+                            "fkeys": {"eid": "entities"},
+                        },
+                    },
+                }
+            )
+        )
+        task_base = t0 + timedelta(seconds=n_db + 3600)
+        pl.DataFrame(
+            {
+                "eid": [0] * n_task_train,
+                "ts": [task_base + timedelta(seconds=i) for i in range(n_task_train)],
+                "y": [float(i % 2) for i in range(n_task_train)],
+            }
+        ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+        pl.DataFrame(
+            {
+                "eid": [0] * n_task_val,
+                "ts": [
+                    task_base + timedelta(seconds=n_task_train + i + 1)
+                    for i in range(n_task_val)
+                ],
+                "y": [1.0] * n_task_val,
+            }
+        ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+        (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "task",
+                    "kind": "forecast",
+                    "task_type": "regression",
+                    "entity_table": "entities",
+                    "entity_col": "eid",
+                    "target_col": "y",
+                    "time_col": "ts",
+                }
+            )
+        )
+        pre_dir = tmp_path / f"pre_{tag}"
+        preprocess(str(ds_dir), str(pre_dir), source="test")
+        _write_fake_embeddings(pre_dir / tag)
+        return pre_dir
+
+    pre_a = make_hub("det_cold", 300, 300, 2)
+    pre_b = make_hub("det_warm", 300, 300, 2)
+
+    def make_ds(pre_dir: Path, name: str) -> tuple[RustlerDataset, int, int]:
+        tasks = get_tasks(str(pre_dir), [(name, "task")], ("val",))
+        ds = RustlerDataset(
+            tasks=tasks,
+            pre_dir=str(pre_dir),
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+            local_ctx_size_list=[128],
+            bfs_width_list=[16],
+            num_walks=0,
+            walk_length=5,
+            prefer_latest_list=[True],
+            mask_prob_max=0.0,
+            embedder="all-MiniLM-L12-v2",
+            d_text=384,
+            shuffle_seed=0,
+            context_seed=0,
+            items_per_task=-1,
+            quiet=True,
+            ignore_data_errors=False,
+            mmap_populate=False,
+            legacy_boolean=False,
+            timeout_per_item=30.0,
+            vector_db_path=None,
+            db_cutoff=None,
+            max_f2p_nbrs=1,
+            allow_missing_targets=False,
+            p2f_latest=True,
+            p2f_stratify=True,
+            p2f_detail_dfs=True,
+            emit_p2f_stats=True,
+        )
+        info = json.loads((pre_dir / name / "table_info.json").read_text())
+        return (
+            ds,
+            info["task:Val"]["node_idx_offset"],
+            info["entities:Db"]["node_idx_offset"],
+        )
+
+    ds_cold, val_off_a, ent_a = make_ds(pre_a, "det_cold")
+    b_cold = ds_cold._process_batch(
+        ds_cold.sampler.batch_for_nodes_py([val_off_a + 1], 0, 128)
+    )
+
+    ds_warm, val_off_b, ent_b = make_ds(pre_b, "det_warm")
+    ds_warm._process_batch(ds_warm.sampler.batch_for_nodes_py([val_off_b], 0, 128))
+    b_warm = ds_warm._process_batch(
+        ds_warm.sampler.batch_for_nodes_py([val_off_b + 1], 0, 128)
+    )
+
+    mask_a = (~b_cold["is_padding"][0]) & (b_cold["node_idxs"][0] == ent_a)
+    mask_b = (~b_warm["is_padding"][0]) & (b_warm["node_idxs"][0] == ent_b)
+    assert mask_a.any() and mask_b.any()
+    torch.testing.assert_close(
+        b_cold["p2f_stats"][0][mask_a][0],
+        b_warm["p2f_stats"][0][mask_b][0],
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    for tag, n_db, n_train in (
+        ("trail_exact", 500, 5_000),
+        ("trail_fast", 500, 17_000),
+    ):
+        pre_tr = make_hub(tag, n_db, n_train, 1)
+        ds_tr, val_off_tr, ent_tr = make_ds(pre_tr, tag)
+        b_tr = ds_tr._process_batch(
+            ds_tr.sampler.batch_for_nodes_py([val_off_tr], 0, 128)
+        )
+        ent_mask = (~b_tr["is_padding"][0]) & (b_tr["node_idxs"][0] == ent_tr)
+        assert ent_mask.any()
+        st = b_tr["p2f_stats"][0][ent_mask][0].numpy()
+        assert st[0] > 0.0
+        assert st[1] > 0.0 or st[2] > 0.0
+        assert st[6] == 1.0
+        assert st[7] > 0.0
+
+
+def test_net_num_classes_guard_quantile_buffer_and_tied_bucket_topup(
+    tmp_path: Path,
+) -> None:
+    from rt.model.net import QUANTILE_LEVELS
+
+    for bad_loss in ("huber", "l1", "bce", "quantile"):
+        with pytest.raises(
+            ValueError, match="num_classes is only valid with loss_fn='ce'"
+        ):
+            RelationalTransformer(
+                num_blocks=0,
+                d_model=32,
+                d_text=384,
+                num_heads=2,
+                d_ff=64,
+                compile=False,
+                materialize_attn_masks=True,
+                loss_fn=bad_loss,
+                num_classes=3,
+            )
+
+    q_net = RelationalTransformer(
+        num_blocks=0,
+        d_model=32,
+        d_text=384,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="quantile",
+    ).to(torch.bfloat16)
+    assert "_quantile_pct" not in q_net.state_dict()
+    assert q_net._quantile_pct.dtype == torch.int64
+    torch.testing.assert_close(
+        q_net._quantile_pct.to(torch.float32) / 100.0,
+        torch.tensor(QUANTILE_LEVELS, dtype=torch.float32),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2022, 1, 1)
+    pl.DataFrame({"eid": [0], "tag": ["e0"]}).write_parquet(
+        ds_dir / "db" / "entities.parquet"
+    )
+    n_ev = 50
+    pl.DataFrame(
+        {
+            "evid": list(range(n_ev)),
+            "eid": [0] * n_ev,
+            "v": [float(i) for i in range(n_ev)],
+            "ts": [t0] * n_ev,
+        }
+    ).write_parquet(ds_dir / "db" / "events.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "tied",
+                "tables": {
+                    "entities": {"pkey": "eid"},
+                    "events": {
+                        "pkey": "evid",
+                        "time_col": "ts",
+                        "fkeys": {"eid": "entities"},
+                    },
+                },
+            }
+        )
+    )
+    pl.DataFrame(
+        {"eid": [0], "ts": [t0 + timedelta(days=1)], "y": [1.0]}
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "regression",
+                "entity_table": "entities",
+                "entity_col": "eid",
+                "target_col": "y",
+                "time_col": "ts",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "tied")
+    info = json.loads((pre_dir / "tied" / "table_info.json").read_text())
+    ev_off = info["events:Db"]["node_idx_offset"]
+
+    s = _sample_one(
+        pre_dir,
+        "tied",
+        "train",
+        0,
+        ctx_size=256,
+        local_ctx_size=256,
+        bfs_width=12,
+        num_walks=0,
+        prefer_latest=True,
+        max_f2p_nbrs=1,
+        p2f_latest=True,
+        p2f_stratify=True,
+        p2f_detail_dfs=True,
+        emit_p2f_stats=False,
+    )
+    valid = ~s["is_padding"]
+    ev_nodes = {
+        int(n) for n in s["node_idxs"][valid] if ev_off <= int(n) < ev_off + n_ev
+    }
+    assert len(ev_nodes) == 12

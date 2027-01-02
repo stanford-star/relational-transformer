@@ -152,13 +152,9 @@ const DRAW_BUDGET: usize = 2;
 
 const MISSING_TARGET_CELL: usize = usize::MAX;
 
-struct TableBuckets {
-    buckets: Vec<(i32, bool, Vec<u32>)>,
-    exact: bool,
-}
+type TableBuckets = Vec<(i32, bool, Vec<u32>)>;
 
 const BUCKET_EXACT_MAX_LEN: usize = 16_384;
-const MEGA_HUB_MIN_LEN: usize = 262_144;
 const P2F_CACHE_MAX_ELEMS: usize = 64_000_000;
 const P2F_STATS_DIM: usize = 8;
 
@@ -452,7 +448,7 @@ struct Dataset {
     mmap_populated: bool,
     p2f_table_cache: DashMap<i32, Arc<TableBuckets>>,
     p2f_table_cache_elems: AtomicUsize,
-    p2f_stats_cache: DashMap<(i32, i64), [f32; P2F_STATS_DIM]>,
+    p2f_stats_cache: DashMap<(i32, Option<i64>), [f32; P2F_STATS_DIM]>,
 
     #[cfg(feature = "vecdb")]
     vector_db: Option<HashMap<String, VectorDbEntry>>,
@@ -2322,7 +2318,6 @@ impl Sampler {
              f2p_ftr: &mut Vec<(usize, i32)>,
              frontier: &mut Frontier,
              target_p2f_cache: &mut Option<&mut HashMap<i32, usize>>,
-             node_p2f_stats: &mut Option<&mut HashMap<i32, [f32; P2F_STATS_DIM]>>,
              rng: &mut StdRng| {
                 let full_p2f = get_p2f_edges(dataset, node_idx).as_slice();
                 if full_p2f.is_empty() {
@@ -2353,12 +2348,11 @@ impl Sampler {
                         || edge.table_name_idx == start_node.table_name_idx
                 };
 
-                if use_stratify || use_detail_dfs || use_degree {
+                if use_stratify || use_detail_dfs {
                     let cached_tb = if let Some(hit) = dataset.p2f_table_cache.get(&node_idx) {
                         Some(Arc::clone(&hit))
                     } else if full_p2f.len() > 256
-                        && (full_p2f.len() <= BUCKET_EXACT_MAX_LEN
-                            || (full_p2f.len() > MEGA_HUB_MIN_LEN && dataset.mmap_populated))
+                        && full_p2f.len() <= BUCKET_EXACT_MAX_LEN
                         && dataset.p2f_table_cache_elems.load(Ordering::Relaxed)
                             < P2F_CACHE_MAX_ELEMS
                     {
@@ -2366,14 +2360,11 @@ impl Sampler {
                     } else {
                         None
                     };
-                    let is_large_approx = match cached_tb {
-                        Some(ref tb) => !tb.exact,
-                        None => valid_edges > BUCKET_EXACT_MAX_LEN,
-                    };
+                    let is_large_approx = cached_tb.is_none() && valid_edges > BUCKET_EXACT_MAX_LEN;
                     let inline_tb;
                     let buckets_ref: &[(i32, bool, Vec<u32>)] = if let Some(ref arc_tb) = cached_tb
                     {
-                        &arc_tb.buckets
+                        arc_tb.as_slice()
                     } else if !is_large_approx {
                         inline_tb = build_inline_buckets(p2f_edges);
                         &inline_tb
@@ -2390,27 +2381,6 @@ impl Sampler {
                         inline_tb = Vec::new();
                         &inline_tb
                     };
-
-                    if use_degree
-                        && let Some(stats_map) = node_p2f_stats.as_deref_mut()
-                        && !stats_map.contains_key(&node_idx)
-                    {
-                        let skey = (node_idx, bound.unwrap_or(i64::MIN));
-                        let st = if let Some(hit) = dataset.p2f_stats_cache.get(&skey) {
-                            *hit
-                        } else {
-                            let computed = if is_large_approx {
-                                compute_p2f_stats_fast(dataset, p2f_edges, bound)
-                            } else {
-                                compute_p2f_stats(dataset, p2f_edges, buckets_ref, valid_edges, bound)
-                            };
-                            if dataset.p2f_stats_cache.len() < 524_288 {
-                                dataset.p2f_stats_cache.insert(skey, computed);
-                            }
-                            computed
-                        };
-                        stats_map.insert(node_idx, st);
-                    }
 
                     if use_stratify || (use_detail_dfs && !is_large_approx) {
                         let mut detail_excluded_tables: Vec<i32> = Vec::new();
@@ -2539,7 +2509,6 @@ impl Sampler {
                             &mut f2p_ftr,
                             &mut frontier,
                             &mut target_p2f_cache,
-                            &mut node_p2f_stats,
                             rng,
                         );
                     }
@@ -2592,53 +2561,11 @@ impl Sampler {
             }
 
             if use_degree
-                && full_p2f.len() > 64
                 && let Some(stats_map) = node_p2f_stats.as_deref_mut()
                 && !stats_map.contains_key(&node_idx)
             {
-                let skey = (node_idx, bound.unwrap_or(i64::MIN));
-                if let Some(hit) = dataset.p2f_stats_cache.get(&skey) {
-                    stats_map.insert(node_idx, *hit);
-                } else {
-                    let valid_edges = if use_cache
-                        && let Some(cache) = target_p2f_cache.as_deref_mut()
-                    {
-                        *cache.entry(node_idx).or_insert_with(|| {
-                            full_p2f.partition_point(|edge| {
-                                edge_visible_us(dataset, edge, bound, target_ts)
-                            })
-                        })
-                    } else if bound.is_some() {
-                        full_p2f.partition_point(|edge| {
-                            edge_visible_us(dataset, edge, bound, target_ts)
-                        })
-                    } else {
-                        full_p2f.partition_point(|edge| {
-                            dataset.node_vis_us(edge.node_idx.into()).is_none()
-                        })
-                    };
-                    if valid_edges > 0 {
-                        let exact_tb = dataset
-                            .p2f_table_cache
-                            .get(&node_idx)
-                            .and_then(|hit| hit.exact.then(|| Arc::clone(&hit)));
-                        let st = if let Some(ref tb) = exact_tb {
-                            compute_p2f_stats(
-                                dataset,
-                                &full_p2f[..valid_edges],
-                                &tb.buckets,
-                                valid_edges,
-                                bound,
-                            )
-                        } else {
-                            compute_p2f_stats_fast(dataset, &full_p2f[..valid_edges], bound)
-                        };
-                        if dataset.p2f_stats_cache.len() < 524_288 {
-                            dataset.p2f_stats_cache.insert(skey, st);
-                        }
-                        stats_map.insert(node_idx, st);
-                    }
-                }
+                let st = compute_node_p2f_stats(dataset, node_idx, full_p2f, bound);
+                stats_map.insert(node_idx, st);
             }
 
             if full_p2f.len() <= 64 {
@@ -2648,7 +2575,6 @@ impl Sampler {
                     &mut f2p_ftr,
                     &mut frontier,
                     &mut target_p2f_cache,
-                    &mut node_p2f_stats,
                     rng,
                 );
             } else {
@@ -2737,6 +2663,120 @@ fn build_large_p2f_buckets(
     buckets
 }
 
+fn compute_node_p2f_stats(
+    dataset: &Dataset,
+    node_idx: i32,
+    full_p2f: &[ArchivedEdge],
+    bound: Option<i64>,
+) -> [f32; P2F_STATS_DIM] {
+    let skey = (node_idx, bound);
+    if let Some(hit) = dataset.p2f_stats_cache.get(&skey) {
+        return *hit;
+    }
+    let valid_db_edges = match bound {
+        Some(b) => full_p2f.partition_point(|e| {
+            if e.table_type == ArchivedTableType::Db
+                && let Some(ts) = e.timestamp.as_ref()
+            {
+                let ts_sec = i32::from(*ts) as i64;
+                if ts_sec > i32::MIN as i64 && ts_sec < i32::MAX as i64 {
+                    let b_sec = b.div_euclid(1_000_000);
+                    if ts_sec < b_sec {
+                        return true;
+                    }
+                    if ts_sec > b_sec {
+                        return false;
+                    }
+                }
+            }
+            match dataset.node_vis_us(e.node_idx.into()) {
+                Some(v) => v != i64::MAX && v <= b,
+                None => true,
+            }
+        }),
+        None => full_p2f.partition_point(|e| dataset.node_vis_us(e.node_idx.into()).is_none()),
+    };
+    let db_slice = &full_p2f[..valid_db_edges];
+    let st = if db_slice.is_empty() {
+        [0.0; P2F_STATS_DIM]
+    } else if valid_db_edges <= BUCKET_EXACT_MAX_LEN {
+        if valid_db_edges > 256 && full_p2f.len() <= BUCKET_EXACT_MAX_LEN {
+            if let Some(hit) = dataset.p2f_table_cache.get(&node_idx) {
+                compute_p2f_stats(dataset, db_slice, hit.as_slice(), valid_db_edges, bound)
+            } else if dataset.p2f_table_cache_elems.load(Ordering::Relaxed) < P2F_CACHE_MAX_ELEMS {
+                let tb = get_or_build_buckets(dataset, node_idx, full_p2f);
+                compute_p2f_stats(dataset, db_slice, tb.as_slice(), valid_db_edges, bound)
+            } else {
+                compute_p2f_stats_linear(dataset, db_slice, bound)
+            }
+        } else {
+            compute_p2f_stats_linear(dataset, db_slice, bound)
+        }
+    } else {
+        compute_p2f_stats_fast(dataset, db_slice, bound)
+    };
+    if dataset.p2f_stats_cache.len() < 524_288 {
+        dataset.p2f_stats_cache.insert(skey, st);
+    }
+    st
+}
+
+fn compute_p2f_stats_linear(
+    dataset: &Dataset,
+    p2f_edges: &[ArchivedEdge],
+    bound: Option<i64>,
+) -> [f32; P2F_STATS_DIM] {
+    const WINDOWS_US: [i64; 5] = [
+        3_600_000_000,
+        86_400_000_000,
+        7 * 86_400_000_000,
+        30 * 86_400_000_000,
+        365 * 86_400_000_000,
+    ];
+    let mut total_db: usize = 0;
+    let mut w_counts: [usize; 5] = [0; 5];
+    let mut latest_ts: Option<i64> = None;
+    let lo_bounds = bound.map(|b| WINDOWS_US.map(|w| b.saturating_sub(w)));
+
+    for e in p2f_edges.iter() {
+        if e.table_type != ArchivedTableType::Db {
+            continue;
+        }
+        total_db += 1;
+        if let Some(vis) = dataset.node_vis_us(e.node_idx.into()) {
+            latest_ts = Some(match latest_ts {
+                Some(prev) => prev.max(vis),
+                None => vis,
+            });
+            if let Some(los) = lo_bounds {
+                for (wi, &lo) in los.iter().enumerate() {
+                    if vis >= lo {
+                        w_counts[wi] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let (has_latest, age_h) = match (bound, latest_ts) {
+        (Some(b), Some(lt)) => {
+            let age_us = b.saturating_sub(lt).max(0) as f64;
+            (1.0f32, ((age_us / 3_600_000_000.0).ln_1p()) as f32)
+        }
+        _ => (0.0f32, 0.0f32),
+    };
+    [
+        (total_db as f32).ln_1p(),
+        (w_counts[0] as f32).ln_1p(),
+        (w_counts[1] as f32).ln_1p(),
+        (w_counts[2] as f32).ln_1p(),
+        (w_counts[3] as f32).ln_1p(),
+        (w_counts[4] as f32).ln_1p(),
+        has_latest,
+        age_h,
+    ]
+}
+
 fn compute_p2f_stats_fast(
     dataset: &Dataset,
     p2f_edges: &[ArchivedEdge],
@@ -2758,7 +2798,7 @@ fn compute_p2f_stats_fast(
         if len == 0 {
             return 0.0;
         }
-        let probes = len.min(32);
+        let probes = len.min(64);
         let step = (len / probes).max(1);
         let mut db_hits = 0usize;
         let mut total = 0usize;
@@ -2776,20 +2816,15 @@ fn compute_p2f_stats_fast(
     let total_db = ((n as f64) * db_frac(0, n)).round() as f32;
 
     let mut latest_ts: Option<i64> = None;
-    let scan_lo = n.saturating_sub(4_096);
-    for i in (scan_lo..n).rev() {
+    for i in (0..n).rev() {
         if p2f_edges[i].table_type == ArchivedTableType::Db {
             latest_ts = dataset.node_vis_us(p2f_edges[i].node_idx.into());
-            if latest_ts.is_some() {
-                break;
-            }
+            break;
         }
     }
 
     let mut w_counts: [f32; 5] = [0.0; 5];
-    if let Some(b) = bound
-        && latest_ts.is_some()
-    {
+    if let Some(b) = bound {
         for (wi, &w) in WINDOWS_US.iter().enumerate() {
             let lo_ts = Some(b.saturating_sub(w));
             let pos = p2f_edges.partition_point(|e| dataset.node_vis_us(e.node_idx.into()) < lo_ts);
@@ -2802,7 +2837,7 @@ fn compute_p2f_stats_fast(
 
     let (has_latest, age_h) = match (bound, latest_ts) {
         (Some(b), Some(lt)) => {
-            let age_us = (b - lt).max(0) as f64;
+            let age_us = b.saturating_sub(lt).max(0) as f64;
             (1.0f32, ((age_us / 3_600_000_000.0).ln_1p()) as f32)
         }
         _ => (0.0f32, 0.0f32),
@@ -2819,56 +2854,6 @@ fn compute_p2f_stats_fast(
     ]
 }
 
-fn build_capped_buckets(
-    edges: &[ArchivedEdge],
-    max_per_bucket: usize,
-    exact_tail: usize,
-) -> Vec<(i32, bool, Vec<u32>)> {
-    let mut counts: Vec<(i32, bool, usize)> = Vec::with_capacity(4);
-    for e in edges.iter() {
-        let t = i32::from(e.table_name_idx);
-        let d = e.table_type == ArchivedTableType::Db;
-        if let Some((_, _, c)) = counts.iter_mut().find(|(bt, bd, _)| *bt == t && *bd == d) {
-            *c += 1;
-        } else {
-            counts.push((t, d, 1));
-        }
-    }
-    counts.sort_by_key(|(t, d, _)| (*t, *d));
-    let n_b = counts.len();
-    let mut buckets: Vec<(i32, bool, Vec<u32>)> = counts
-        .iter()
-        .map(|&(t, d, c)| (t, d, Vec::with_capacity(c.min(max_per_bucket))))
-        .collect();
-    let mut seen = vec![0usize; n_b];
-    let mut next_keep = vec![0usize; n_b];
-    let prefix_cap = max_per_bucket.saturating_sub(exact_tail).max(1);
-    for (i, e) in edges.iter().enumerate() {
-        let t = i32::from(e.table_name_idx);
-        let d = e.table_type == ArchivedTableType::Db;
-        let bi = counts
-            .iter()
-            .position(|&(bt, bd, _)| bt == t && bd == d)
-            .unwrap();
-        let total = counts[bi].2;
-        let k = seen[bi];
-        seen[bi] = k + 1;
-        if total <= max_per_bucket {
-            buckets[bi].2.push(i as u32);
-        } else {
-            let tail_start = total - exact_tail;
-            if k >= tail_start {
-                buckets[bi].2.push(i as u32);
-            } else if k == next_keep[bi] {
-                buckets[bi].2.push(i as u32);
-                let pushed = buckets[bi].2.len();
-                next_keep[bi] = (pushed * tail_start) / prefix_cap;
-            }
-        }
-    }
-    buckets
-}
-
 fn get_or_build_buckets(
     dataset: &Dataset,
     node_idx: i32,
@@ -2877,14 +2862,9 @@ fn get_or_build_buckets(
     if let Some(hit) = dataset.p2f_table_cache.get(&node_idx) {
         return Arc::clone(&hit);
     }
-    let exact = full_edges.len() <= BUCKET_EXACT_MAX_LEN;
-    let buckets = if exact {
-        build_inline_buckets(full_edges)
-    } else {
-        build_capped_buckets(full_edges, 32_768, 8_192)
-    };
+    let buckets = build_inline_buckets(full_edges);
     let stored: usize = buckets.iter().map(|(_, _, v)| v.len()).sum();
-    let tb = Arc::new(TableBuckets { buckets, exact });
+    let tb = Arc::new(buckets);
     if dataset.p2f_table_cache.len() < 131_072
         && dataset.p2f_table_cache_elems.load(Ordering::Relaxed) + stored <= P2F_CACHE_MAX_ELEMS
         && dataset
@@ -2949,7 +2929,7 @@ fn compute_p2f_stats(
 
     let (has_latest, age_h) = match (bound, latest_ts) {
         (Some(b), Some(lt)) => {
-            let age_us = (b - lt).max(0) as f64;
+            let age_us = b.saturating_sub(lt).max(0) as f64;
             (1.0f32, ((age_us / 3_600_000_000.0).ln_1p()) as f32)
         }
         _ => (0.0f32, 0.0f32),
@@ -3002,20 +2982,21 @@ fn sample_from_bucket(
     let mut out = Vec::with_capacity(quota);
     if timed.len() >= quota {
         let log_recency = timed.len() > quota * 2;
-        let q_latest = if log_recency {
+        let q_latest_init = if log_recency {
             (quota * 2).div_ceil(3)
         } else {
             quota
         };
-        let q_hist = quota - q_latest;
         let t_cut = dataset
-            .node_vis_us(p2f_edges[timed[timed.len() - q_latest] as usize].node_idx.into());
+            .node_vis_us(p2f_edges[timed[timed.len() - q_latest_init] as usize].node_idx.into());
         let lo = timed.partition_point(|&ei| {
             dataset.node_vis_us(p2f_edges[ei as usize].node_idx.into()) < t_cut
         });
         let hi = timed.partition_point(|&ei| {
             dataset.node_vis_us(p2f_edges[ei as usize].node_idx.into()) <= t_cut
         });
+        let q_hist = (quota - q_latest_init).min(lo);
+        let q_latest = quota - q_hist;
         for &ei in &timed[hi..] {
             let nidx: i32 = p2f_edges[ei as usize].node_idx.into();
             out.push((nidx, dataset.node_vis_us(nidx)));
@@ -3035,19 +3016,26 @@ fn sample_from_bucket(
                 }
             }
         }
-        if q_hist > 0 && lo > 0 {
-            let mut seen_pos: HashSet<usize> = HashSet::with_capacity(q_hist);
-            let max_off = lo as f64;
-            for _ in 0..(q_hist * 3) {
-                if seen_pos.len() == q_hist {
-                    break;
-                }
-                let u: f64 = rng.random();
-                let off = (max_off.powf(u) - 1.0).clamp(0.0, max_off - 1.0) as usize;
-                let pos = lo - 1 - off;
-                if seen_pos.insert(pos) {
-                    let nidx: i32 = p2f_edges[timed[pos] as usize].node_idx.into();
+        if q_hist > 0 {
+            if lo <= q_hist {
+                for &ei in &timed[..lo] {
+                    let nidx: i32 = p2f_edges[ei as usize].node_idx.into();
                     out.push((nidx, dataset.node_vis_us(nidx)));
+                }
+            } else {
+                let mut seen_pos: HashSet<usize> = HashSet::with_capacity(q_hist);
+                let max_off = lo as f64;
+                for _ in 0..(q_hist * 3) {
+                    if seen_pos.len() == q_hist {
+                        break;
+                    }
+                    let u: f64 = rng.random();
+                    let off = (max_off.powf(u) - 1.0).clamp(0.0, max_off - 1.0) as usize;
+                    let pos = lo - 1 - off;
+                    if seen_pos.insert(pos) {
+                        let nidx: i32 = p2f_edges[timed[pos] as usize].node_idx.into();
+                        out.push((nidx, dataset.node_vis_us(nidx)));
+                    }
                 }
             }
         }

@@ -304,6 +304,10 @@ class RelationalTransformer(nn.Module):
             raise ValueError(
                 f"loss_fn='ce' requires num_classes >= 2, got {num_classes!r}"
             )
+        if loss_fn != "ce" and num_classes is not None:
+            raise ValueError(
+                f"num_classes is only valid with loss_fn='ce', got loss_fn={loss_fn!r}, num_classes={num_classes!r}"
+            )
         self.materialize_attn_masks = materialize_attn_masks
         self.loss_fn = loss_fn
         self.num_classes = None if num_classes is None else int(num_classes)
@@ -375,6 +379,13 @@ class RelationalTransformer(nn.Module):
             self.quantile_delta = nn.Linear(d_model, len(QUANTILE_LEVELS), bias=True)
             nn.init.zeros_(self.quantile_delta.weight)
             nn.init.zeros_(self.quantile_delta.bias)
+            self.register_buffer(
+                "_quantile_pct",
+                torch.tensor(
+                    [round(q * 100) for q in QUANTILE_LEVELS], dtype=torch.int64
+                ),
+                persistent=False,
+            )
         else:
             self.quantile_delta = None
 
@@ -676,9 +687,7 @@ class RelationalTransformer(nn.Module):
                 base = F.linear(x_f, dec.weight.float(), dec.bias.float())
                 qd = self.quantile_delta
                 q_pred = base + F.linear(x_f, qd.weight.float(), qd.bias.float())
-                levels = torch.tensor(
-                    QUANTILE_LEVELS, device=x.device, dtype=torch.float32
-                )
+                levels = self._quantile_pct.to(torch.float32) / 100.0
                 err = y_calc - q_pred
                 loss_t = torch.maximum(levels * err, (levels - 1.0) * err).mean(-1)
                 n_tokens = sem_type_mask.sum()
