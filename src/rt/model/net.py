@@ -229,14 +229,20 @@ class RelationalTransformer(nn.Module):
         compile,
         materialize_attn_masks,
         loss_fn="huber",
+        num_classes=None,
     ):
         super().__init__()
-        if loss_fn not in ("huber", "l1", "bce"):
+        if loss_fn not in ("huber", "l1", "bce", "ce"):
             raise ValueError(
-                f"unknown loss_fn {loss_fn!r}; expected 'huber', 'l1' or 'bce'"
+                f"unknown loss_fn {loss_fn!r}; expected 'huber', 'l1', 'bce' or 'ce'"
+            )
+        if loss_fn == "ce" and (num_classes is None or num_classes < 2):
+            raise ValueError(
+                f"loss_fn='ce' requires num_classes >= 2, got {num_classes!r}"
             )
         self.materialize_attn_masks = materialize_attn_masks
         self.loss_fn = loss_fn
+        self.num_classes = None if num_classes is None else int(num_classes)
         self.enc_dict = nn.ModuleDict(
             {
                 "number": nn.Linear(1, d_model, bias=True),
@@ -252,6 +258,12 @@ class RelationalTransformer(nn.Module):
                 "datetime": nn.Linear(d_model, 1, bias=True),
             }
         )
+        if self.num_classes is not None:
+            self.enc_dict["multiclass"] = nn.Embedding(self.num_classes, d_model)
+            nn.init.zeros_(self.enc_dict["multiclass"].weight)
+            self.dec_dict["multiclass"] = nn.Linear(
+                d_model, self.num_classes, bias=True
+            )
         self.norm_dict = nn.ModuleDict(
             {
                 "number": RMSNorm(d_model, eps=1e-6),
@@ -308,6 +320,7 @@ class RelationalTransformer(nn.Module):
                 else m.get("materialize_attn_masks", True)
             ),
             loss_fn=m.get("loss_fn", "huber"),
+            num_classes=m.get("num_classes"),
         )
         model.load_state_dict(state_dict)
         model.config = config
@@ -338,6 +351,7 @@ class RelationalTransformer(nn.Module):
         )
         sem_types = batch["sem_types"].gather(1, sort_idxs)
         is_targets = batch["is_targets"].gather(1, sort_idxs)
+        class_value_idxs = batch["class_value_idxs"].gather(1, sort_idxs)
         type_values = {}
         for t in SEM_TYPE_NAMES:
             k = t + "_values"
@@ -445,6 +459,27 @@ class RelationalTransformer(nn.Module):
                 * ((sem_types == i) & is_targets & ~is_padding)[..., None]
             )
 
+        if self.num_classes is not None:
+            has_target = is_targets.any(dim=1, keepdim=True)
+            first_target = is_targets.long().argmax(dim=1, keepdim=True)
+            target_col = col_name_idxs.gather(1, first_target)
+            target_table = table_name_idxs.gather(1, first_target)
+            same_target = (
+                has_target
+                & (col_name_idxs == target_col)
+                & (table_name_idxs == target_table)
+            )
+            cls_mask = (
+                same_target
+                & (sem_types == 1)
+                & (class_value_idxs >= 0)
+                & (class_value_idxs < self.num_classes)
+                & ~is_targets
+                & ~is_padding
+            )
+            cls_idx = class_value_idxs.long().clamp(0, self.num_classes - 1)
+            x = x + self.enc_dict["multiclass"](cls_idx) * cls_mask[..., None]
+
         for i, block in enumerate(self.blocks):
             x = block(x, block_masks, kv_sizes)
 
@@ -461,6 +496,34 @@ class RelationalTransformer(nn.Module):
         loss_per_seq = x.new_zeros(B)
         sem_type_names = SEM_TYPE_NAMES
         sem_type_losses = {}
+
+        if self.loss_fn == "ce":
+            logits = self.dec_dict["multiclass"](x)
+            valid_mclf = (
+                masks & (class_value_idxs >= 0) & (class_value_idxs < self.num_classes)
+            )
+            ce_targets = class_value_idxs.long().masked_fill(~valid_mclf, -100)
+            loss_ce = F.cross_entropy(
+                logits.float().reshape(-1, self.num_classes),
+                ce_targets.reshape(-1),
+                ignore_index=-100,
+                reduction="none",
+            ).view(B, _S)
+            n_tokens = valid_mclf.sum()
+            sem_type_losses["multiclass"] = (
+                loss_ce * valid_mclf
+            ).sum() / n_tokens.clamp(min=1)
+            loss_per_seq = loss_per_seq.float() + (loss_ce * valid_mclf).sum(dim=1)
+            yhat_out["multiclass"] = logits
+            unused = x.new_zeros(())
+            for name, mod in self.dec_dict.items():
+                if name != "multiclass":
+                    for p in mod.parameters():
+                        unused = unused + p.sum() * 0.0
+            masks_per_seq = valid_mclf.sum(dim=1).float().clamp_min(1.0)
+            loss_per_seq = loss_per_seq / masks_per_seq
+            loss_out = loss_per_seq.mean() + unused.float()
+            return loss_out, yhat_out, sem_type_losses, is_targets
 
         for i, t in enumerate(sem_type_names):
             yhat = self.dec_dict[t](x)
@@ -498,8 +561,18 @@ class RelationalTransformer(nn.Module):
                 for k, v in batch.items()
             }
             _, yhat_dict, _, sorted_is_targets = self(trunc, return_embeddings=False)
-            yhat = yhat_dict["number"].squeeze(-1)
-            preds[ctx_size] = (yhat * sorted_is_targets.to(yhat.dtype)).sum(dim=1).cpu()
+            if self.num_classes is not None:
+                yhat = yhat_dict["multiclass"]
+                preds[ctx_size] = (
+                    (yhat * sorted_is_targets.unsqueeze(-1).to(yhat.dtype))
+                    .sum(dim=1)
+                    .cpu()
+                )
+            else:
+                yhat = yhat_dict["number"].squeeze(-1)
+                preds[ctx_size] = (
+                    (yhat * sorted_is_targets.to(yhat.dtype)).sum(dim=1).cpu()
+                )
         return preds
 
 

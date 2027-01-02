@@ -274,8 +274,12 @@ class Evaluator:
                     _sync()
                     t_predict += time.perf_counter() - _t
 
-                    vals = batch["number_values"].squeeze(-1)
-                    y = (vals * batch["is_targets"].to(vals.dtype)).sum(dim=1)
+                    if eval_task.task_type == "mclf":
+                        vals = batch["class_value_idxs"].to(torch.int64)
+                        y = (vals * batch["is_targets"].to(torch.int64)).sum(dim=1)
+                    else:
+                        vals = batch["number_values"].squeeze(-1)
+                        y = (vals * batch["is_targets"].to(vals.dtype)).sum(dim=1)
                     assert y.size(0) == batch_mask.size(0)
                     labels.append(y)
                     batch_masks.append(batch_mask)
@@ -311,7 +315,17 @@ class Evaluator:
                 t_gather += time.perf_counter() - _t
                 _t = time.perf_counter()
                 if global_rank == 0:
-                    labels_np = labels_gathered[masks_gathered].float().cpu().numpy()
+                    if eval_task.task_type == "mclf":
+                        labels_np = (
+                            labels_gathered[masks_gathered]
+                            .to(torch.int64)
+                            .cpu()
+                            .numpy()
+                        )
+                    else:
+                        labels_np = (
+                            labels_gathered[masks_gathered].float().cpu().numpy()
+                        )
 
                 node_idxs_np = None
                 if with_node_idxs:
@@ -351,7 +365,7 @@ class Evaluator:
                         ).to(device)
                         if ddp:
                             preds_gathered = torch.empty(
-                                preds.size(0) * world_size,
+                                (preds.size(0) * world_size, *preds.shape[1:]),
                                 dtype=preds.dtype,
                                 device=device,
                             )

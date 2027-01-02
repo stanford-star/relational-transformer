@@ -12,12 +12,12 @@ import wandb
 
 from rt.data import get_tasks
 from rt.eval.evaluator import Evaluator
-from rt.eval.metrics import metric_for
+from rt.eval.metrics import metric_for, softmax
 from rt.eval.relbench import _emit_and_score
 from rt.model import load_rt_model
 from rt.utils import log, setup_env
 
-METRIC_NAMES = {"clf": "auroc", "reg": "nmae"}
+METRIC_NAMES = {"clf": "auroc", "reg": "nmae", "mclf": "log_loss"}
 
 
 def setup_dist(num_workers: int = 0):
@@ -522,6 +522,8 @@ def run_ensemble(
                         ):
                             key = (task.db_name, task.table_name, ctx)
                             p = preds_by_prefix[""].astype(np.float64)
+                            if task.task_type == "mclf":
+                                p = softmax(p)
                             if key not in acc:
                                 acc[key] = [labels, np.zeros_like(p), task.task_type]
                             acc[key][1] += p
@@ -674,6 +676,8 @@ def run_ensemble(
                         if ctx != won_ctx[key]:
                             continue
                         p = preds_by_prefix[""].astype(np.float64)
+                        if task.task_type == "mclf":
+                            p = softmax(p)
                         if key not in acc:
                             acc[key] = [labels, np.zeros_like(p), task, node_idxs]
                         acc[key][1] += p

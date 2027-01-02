@@ -48,10 +48,20 @@ def dataset_name(dataset_dir: Path) -> str:
 
 
 def run_rustler_pre(
-    dataset_dir: Path, out_dir: Path, source: str, skip_tasks: bool
+    dataset_dir: Path,
+    out_dir: Path,
+    source: str,
+    skip_tasks: bool,
+    base_pre_dir: str | None,
 ) -> None:
     print(f"+ preprocess {dataset_dir} -> {out_dir}", flush=True)
-    preprocess(str(dataset_dir), str(out_dir), source=source, skip_tasks=skip_tasks)
+    preprocess(
+        str(dataset_dir),
+        str(out_dir),
+        source=source,
+        skip_tasks=skip_tasks,
+        base_pre_dir=base_pre_dir,
+    )
 
 
 def embed_dataset(pre_dataset_dir: Path, embedder: str, batch_size: int) -> int:
@@ -133,13 +143,20 @@ def preprocess_one(
     upload_repo: str | None,
     private: bool,
     revision: str | None,
+    base_pre_dir: str | None,
 ) -> Path:
     dataset_dir = resolve_dataset_dir(spec, revision=revision)
     name = dataset_name(dataset_dir)
     pre_dataset_dir = out_dir / name
     print(f"=== preprocessing {name} ({spec}) -> {pre_dataset_dir} ===", flush=True)
 
-    run_rustler_pre(dataset_dir, out_dir, source=spec, skip_tasks=skip_tasks)
+    run_rustler_pre(
+        dataset_dir,
+        out_dir,
+        source=spec,
+        skip_tasks=skip_tasks,
+        base_pre_dir=base_pre_dir,
+    )
     if embed:
         d_text = embed_dataset(pre_dataset_dir, embedder, batch_size)
         update_meta_with_embeddings(pre_dataset_dir, embedder, d_text)
@@ -172,6 +189,7 @@ def one(
     upload_repo: str | None,
     public: bool,
     revision: str | None,
+    base_pre_dir: str | None,
 ) -> None:
     preprocess_one(
         dataset,
@@ -183,6 +201,7 @@ def one(
         upload_repo=upload_repo,
         private=not public,
         revision=revision,
+        base_pre_dir=base_pre_dir,
     )
 
 
@@ -229,6 +248,7 @@ def many(
                 upload_repo=upload_repo,
                 private=not public,
                 revision=revision,
+                base_pre_dir=None,
             )
         except Exception as e:  # noqa: BLE001
             print(

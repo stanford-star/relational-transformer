@@ -449,6 +449,10 @@ class EvalDataset(Dataset):
         )
 
 
-_TASK_TYPE = {"binary_classification": "clf", "regression": "reg"}
+_TASK_TYPE = {
+    "binary_classification": "clf",
+    "regression": "reg",
+    "multiclass_classification": "mclf",
+}
 
 _SEM_TASK_TYPE = {"Boolean": "clf", "Number": "reg"}

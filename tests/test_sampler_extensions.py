@@ -1379,6 +1379,7 @@ def test_train_max_seconds_validation_and_early_stop(
         "materialize_attn_masks": True,
         "loss_fn": "bce",
         "load_ckpt_path": None,
+        "delta_base_path": None,
         "db_task_list": [("tm", "task")],
         "train_splits": ["train"],
         "pre_dir": str(pre_dir),
@@ -1887,3 +1888,423 @@ def test_high_degree_hub_walk_cache_and_determinism(tmp_path: Path) -> None:
     ]
     assert seen_trips
     assert max(seen_trips) < 2000
+
+
+def test_base_pre_dir_overlay_matches_full_preprocess(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2024, 1, 1)
+    pl.DataFrame(
+        {
+            "id": [0, 1, 2],
+            "x": [1.0, 2.0, 3.0],
+            "ts": [t0, t0 + timedelta(days=1), t0 + timedelta(days=2)],
+        }
+    ).write_parquet(ds_dir / "db" / "items.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "ov",
+                "tables": {"items": {"pkey": "id", "time_col": "ts"}},
+            }
+        )
+    )
+    pl.DataFrame(
+        {
+            "item_id": [0, 1, 2],
+            "vis": [
+                t0 + timedelta(days=3),
+                t0 + timedelta(days=4),
+                t0 + timedelta(days=5),
+            ],
+            "lt": [
+                t0 + timedelta(days=4),
+                t0 + timedelta(days=5),
+                t0 + timedelta(days=6),
+            ],
+            "seed": pl.Series([11, 22, 33], dtype=pl.UInt64),
+            "y": [0.0, 1.0, 0.0],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "item_id": [1],
+            "vis": [t0 + timedelta(days=7)],
+            "lt": pl.Series([None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([44], dtype=pl.UInt64),
+            "y": pl.Series([None], dtype=pl.Float64),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "binary_classification",
+                "entity_table": "items",
+                "entity_col": "item_id",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+                "seed_col": "seed",
+            }
+        )
+    )
+
+    full_pre = tmp_path / "full_pre"
+    preprocess(str(ds_dir), str(full_pre), source="test")
+    _write_fake_embeddings(full_pre / "ov")
+
+    base_pre = tmp_path / "base_pre"
+    preprocess(str(ds_dir), str(base_pre), source="test", skip_tasks=True)
+    ov_pre = tmp_path / "ov_pre"
+    preprocess(
+        str(ds_dir),
+        str(ov_pre),
+        source="test",
+        base_pre_dir=str(base_pre / "ov"),
+    )
+    _write_fake_embeddings(ov_pre / "ov")
+
+    full_meta = json.loads((full_pre / "ov" / "meta.json").read_text())
+    ov_meta = json.loads((ov_pre / "ov" / "meta.json").read_text())
+    assert ov_meta["num_nodes"] == full_meta["num_nodes"]
+    assert ov_meta["max_f2p_nbrs"] == full_meta["max_f2p_nbrs"]
+    assert ov_meta["label_time_tables"] == full_meta["label_time_tables"]
+    assert json.loads((ov_pre / "ov" / "table_info.json").read_text()) == json.loads(
+        (full_pre / "ov" / "table_info.json").read_text()
+    )
+
+    s_full = _sample_one(
+        full_pre,
+        "ov",
+        "test",
+        0,
+        ctx_size=64,
+        local_ctx_size=64,
+        bfs_width=16,
+        num_walks=20,
+        context_seed=7,
+        max_f2p_nbrs=1,
+        allow_missing_targets=True,
+    )
+    s_ov = _sample_one(
+        ov_pre,
+        "ov",
+        "test",
+        0,
+        ctx_size=64,
+        local_ctx_size=64,
+        bfs_width=16,
+        num_walks=20,
+        context_seed=7,
+        max_f2p_nbrs=1,
+        allow_missing_targets=True,
+    )
+    for k in (
+        "node_idxs",
+        "f2p_nbr_idxs",
+        "sem_types",
+        "number_values",
+        "is_targets",
+        "is_padding",
+    ):
+        np.testing.assert_array_equal(s_full[k], s_ov[k])
+
+
+def test_multiclass_preprocess_model_train_and_delta_base(tmp_path: Path) -> None:
+    from rt.eval.metrics import metric_for
+    from rt.model import RelationalTransformer, save_model
+
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "db").mkdir(parents=True)
+    (ds_dir / "tasks" / "task").mkdir(parents=True)
+    t0 = datetime(2024, 1, 1)
+    pl.DataFrame(
+        {
+            "id": [0, 1, 2],
+            "x": [1.0, 2.0, 3.0],
+            "ts": [t0, t0 + timedelta(days=1), t0 + timedelta(days=2)],
+        }
+    ).write_parquet(ds_dir / "db" / "items.parquet")
+    (ds_dir / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "mc",
+                "tables": {"items": {"pkey": "id", "time_col": "ts"}},
+            }
+        )
+    )
+    classes = ["alpha", "beta", "gamma"]
+    pl.DataFrame(
+        {
+            "item_id": [0, 1, 2, 0, 1, 2],
+            "note": ["n0", "n1", "n2", "n0", "n1", "n2"],
+            "vis": [t0 + timedelta(days=3 + i) for i in range(6)],
+            "lt": [t0 + timedelta(days=4 + i) for i in range(6)],
+            "seed": pl.Series([1, 2, 3, 4, 5, 6], dtype=pl.UInt64),
+            "y": ["alpha", "beta", "gamma", "beta", "gamma", "alpha"],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "train.parquet")
+    pl.DataFrame(
+        {
+            "item_id": [0, 1, 2],
+            "note": ["n0", "n1", "n2"],
+            "vis": [t0 + timedelta(days=10 + i) for i in range(3)],
+            "lt": [t0 + timedelta(days=11 + i) for i in range(3)],
+            "seed": pl.Series([11, 12, 13], dtype=pl.UInt64),
+            "y": ["gamma", "alpha", "beta"],
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "val.parquet")
+    pl.DataFrame(
+        {
+            "item_id": [0, 1],
+            "note": ["n0", "n1"],
+            "vis": [t0 + timedelta(days=15), t0 + timedelta(days=16)],
+            "lt": pl.Series([None, None], dtype=pl.Datetime("us")),
+            "seed": pl.Series([21, 22], dtype=pl.UInt64),
+            "y": pl.Series([None, None], dtype=pl.String),
+        }
+    ).write_parquet(ds_dir / "tasks" / "task" / "test.parquet")
+    (ds_dir / "tasks" / "task" / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "task",
+                "kind": "forecast",
+                "task_type": "multiclass_classification",
+                "classes": classes,
+                "entity_table": "items",
+                "entity_col": "item_id",
+                "target_col": "y",
+                "time_col": "vis",
+                "label_time_col": "lt",
+                "seed_col": "seed",
+            }
+        )
+    )
+    pre_dir = tmp_path / "pre"
+    preprocess(str(ds_dir), str(pre_dir), source="test")
+    _write_fake_embeddings(pre_dir / "mc")
+
+    tasks = get_tasks(str(pre_dir), [("mc", "task")], ("train", "val", "test"))
+    assert len(tasks) == 3
+    assert all(t.task_type == "mclf" and t.num_classes == 3 for t in tasks)
+
+    test_sample = _sample_one(
+        pre_dir,
+        "mc",
+        "test",
+        0,
+        ctx_size=64,
+        local_ctx_size=64,
+        bfs_width=16,
+        num_walks=20,
+        context_seed=0,
+        max_f2p_nbrs=1,
+        allow_missing_targets=True,
+    )
+    target_pos = np.flatnonzero(test_sample["is_targets"])
+    assert target_pos.size == 1
+    assert int(test_sample["sem_types"][target_pos[0]]) == 1
+
+    base_ckpt_dir = tmp_path / "base_ckpt"
+    base_ckpt_dir.mkdir()
+    base_net = RelationalTransformer(
+        num_blocks=0,
+        d_model=32,
+        d_text=384,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="huber",
+    )
+    save_model(base_net.state_dict(), base_ckpt_dir / "model.safetensors")
+    (base_ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "embedder": "all-MiniLM-L12-v2",
+                "d_text": 384,
+                "checkpoint_file": "model.safetensors",
+                "model": {
+                    "num_blocks": 0,
+                    "d_model": 32,
+                    "d_text": 384,
+                    "num_heads": 2,
+                    "d_ff": 64,
+                    "materialize_attn_masks": True,
+                    "loss_fn": "huber",
+                },
+            }
+        )
+    )
+
+    out_root = tmp_path / "out"
+    train_main(
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        num_blocks=0,
+        d_model=32,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="ce",
+        load_ckpt_path=str(base_ckpt_dir),
+        delta_base_path=None,
+        db_task_list=[("mc", "task")],
+        train_splits=["train"],
+        pre_dir=str(pre_dir),
+        stage_dir=None,
+        tokens_per_gpu=64,
+        num_workers=0,
+        prefetch_factor=2,
+        ctx_size_list=[32],
+        local_ctx_size_list=[32],
+        bfs_width_list=[16],
+        prefer_latest_list=[False],
+        num_walks=10,
+        walk_length=3,
+        mask_prob_max=0.0,
+        items_per_task=100,
+        delta_finetune=True,
+        optimizer="adamw",
+        lr=1e-3,
+        wd=0.1,
+        lr_warmup_steps=0,
+        lr_decay_steps=0,
+        grad_norm_max=1.0,
+        total_bs=2,
+        total_steps=2,
+        early_stop_after_steps=None,
+        can_select_init_model=False,
+        swa_momentum=0.9,
+        seed=0,
+        mmap_populate=False,
+        timeout_per_item=30.0,
+        eval_freq=2,
+        keep_all_ckpts=False,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=1,
+        eval_live=False,
+        resume_save_mins=60.0,
+        eval_splits=["val"],
+        eval_db_task_list=[("mc", "task")],
+        eval_pre_dir=str(pre_dir),
+        eval_tokens_per_gpu=64,
+        eval_num_workers=0,
+        eval_prefetch_factor=2,
+        eval_num_walks=10,
+        eval_walk_length=3,
+        eval_items_per_task=3,
+        eval_ctx_size_list=[32],
+        eval_mmap_populate=False,
+        eval_shuffle_seed=0,
+        eval_context_seed=0,
+        eval_ensemble_size=2,
+        eval_vector_db_path=None,
+        eval_lcs_bw_pl_grid=[(32, 16, False)],
+        eval_ctx_lcs_bw_pl_grid=None,
+        run_id="mc_r1",
+        targets={},
+        project="p",
+        wandb_entity=None,
+        run_name="mc_r1",
+        wandb_disabled=True,
+        out_root=str(out_root),
+        max_seconds=None,
+    )
+    run_dir = out_root / "no-wandb-entity" / "p" / "mc_r1"
+    best_ckpt = run_dir / "best_swa_mclf.safetensors"
+    assert best_ckpt.is_file()
+    loaded = RelationalTransformer.from_pretrained(str(best_ckpt), device="cpu")
+    assert loaded.num_classes == 3
+    assert loaded.loss_fn == "ce"
+
+    train_main(
+        embedder="all-MiniLM-L12-v2",
+        d_text=384,
+        num_blocks=0,
+        d_model=32,
+        num_heads=2,
+        d_ff=64,
+        compile=False,
+        materialize_attn_masks=True,
+        loss_fn="ce",
+        load_ckpt_path=str(best_ckpt),
+        delta_base_path=str(base_ckpt_dir),
+        db_task_list=[("mc", "task")],
+        train_splits=["train"],
+        pre_dir=str(pre_dir),
+        stage_dir=None,
+        tokens_per_gpu=64,
+        num_workers=0,
+        prefetch_factor=2,
+        ctx_size_list=[32],
+        local_ctx_size_list=[32],
+        bfs_width_list=[16],
+        prefer_latest_list=[False],
+        num_walks=10,
+        walk_length=3,
+        mask_prob_max=0.0,
+        items_per_task=100,
+        delta_finetune=True,
+        optimizer="adamw",
+        lr=1e-3,
+        wd=0.1,
+        lr_warmup_steps=0,
+        lr_decay_steps=0,
+        grad_norm_max=1.0,
+        total_bs=2,
+        total_steps=2,
+        early_stop_after_steps=None,
+        can_select_init_model=False,
+        swa_momentum=0.9,
+        seed=1,
+        mmap_populate=False,
+        timeout_per_item=30.0,
+        eval_freq=None,
+        keep_all_ckpts=False,
+        vector_db_path=None,
+        db_cutoff=None,
+        max_f2p_nbrs=1,
+        eval_live=False,
+        resume_save_mins=60.0,
+        eval_splits=[],
+        eval_db_task_list=[("mc", "task")],
+        eval_pre_dir=str(pre_dir),
+        eval_tokens_per_gpu=64,
+        eval_num_workers=0,
+        eval_prefetch_factor=2,
+        eval_num_walks=10,
+        eval_walk_length=3,
+        eval_items_per_task=3,
+        eval_ctx_size_list=[32],
+        eval_mmap_populate=False,
+        eval_shuffle_seed=0,
+        eval_context_seed=0,
+        eval_ensemble_size=1,
+        eval_vector_db_path=None,
+        eval_lcs_bw_pl_grid=[(32, 16, False)],
+        eval_ctx_lcs_bw_pl_grid=None,
+        run_id="mc_r2",
+        targets={},
+        project="p",
+        wandb_entity=None,
+        run_name="mc_r2",
+        wandb_disabled=True,
+        out_root=str(out_root),
+        max_seconds=None,
+    )
+    assert (
+        out_root / "no-wandb-entity" / "p" / "mc_r2" / "latest_swa.safetensors"
+    ).is_file()
+
+    mname, ll = metric_for(
+        "mclf",
+        np.array([0, 1, 2]),
+        np.array([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]),
+    )
+    assert mname == "log_loss" and 0.0 < ll < 0.5

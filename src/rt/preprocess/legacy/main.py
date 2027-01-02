@@ -107,7 +107,7 @@ def rustler_one_legacy(
 
     pre_dataset_dir = out_dir / name
     print(f"=== preprocessing {name} -> {pre_dataset_dir} ===", flush=True)
-    run_rustler_pre(tf_dir, out_dir, source=spec, skip_tasks=False)
+    run_rustler_pre(tf_dir, out_dir, source=spec, skip_tasks=False, base_pre_dir=None)
     return pre_dataset_dir
 
 

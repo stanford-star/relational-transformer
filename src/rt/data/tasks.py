@@ -4,7 +4,11 @@ from pathlib import Path
 
 from rt.data.resolve import read_meta
 
-_TASK_TYPE = {"binary_classification": "clf", "regression": "reg"}
+_TASK_TYPE = {
+    "binary_classification": "clf",
+    "regression": "reg",
+    "multiclass_classification": "mclf",
+}
 
 
 @dataclass(frozen=True)
@@ -15,6 +19,7 @@ class Task:
     task_type: str
     split: str = ""
     leakage_columns: tuple[tuple[str, str], ...] = ()
+    num_classes: int | None = None
 
 
 def resolve_db_task_list(db_task_list) -> list[tuple[str, str]]:
@@ -57,6 +62,14 @@ def get_tasks(pre_dir, db_task_list, splits) -> list[Task]:
                 ignored.append(f"{db}/{name}")
                 continue
             tt = _TASK_TYPE[t["task_type"]]
+            num_classes = None
+            if tt == "mclf":
+                classes = t.get("classes")
+                if not classes or len(classes) < 2:
+                    raise ValueError(
+                        f"{db}: multiclass task {name!r} has invalid classes={classes!r} in meta.json"
+                    )
+                num_classes = len(classes)
             leaks = tuple(
                 (str(tbl), str(col)) for tbl, col in t.get("remove_columns") or ()
             )
@@ -69,12 +82,30 @@ def get_tasks(pre_dir, db_task_list, splits) -> list[Task]:
             if t.get("kind") == "autocomplete":
                 if "train" in splits:
                     out.append(
-                        Task(db, t["entity_table"], t["target_col"], tt, "train", leaks)
+                        Task(
+                            db,
+                            t["entity_table"],
+                            t["target_col"],
+                            tt,
+                            "train",
+                            leaks,
+                            num_classes,
+                        )
                     )
                 continue
             for split in splits:
                 if split in t.get("splits", []):
-                    out.append(Task(db, name, t["target_col"], tt, split, leaks))
+                    out.append(
+                        Task(
+                            db,
+                            name,
+                            t["target_col"],
+                            tt,
+                            split,
+                            leaks,
+                            num_classes,
+                        )
+                    )
 
     if ignored:
         print(f"ignored {len(ignored)} task(s) this build cannot predict:", flush=True)

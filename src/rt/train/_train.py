@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader
 
 from rt.data import TrainDataset, get_tasks, stage_paths
 from rt.eval import Evaluator, member_context_seed, metric_for
+from rt.eval.metrics import softmax
 from rt.model import (
     RelationalTransformer,
     load_model,
@@ -27,7 +28,11 @@ from rt.train.muon import Muon
 from rt.train.swa import SwaState
 from rt.utils import fmt_bytes, fmt_duration, log, setup_env
 
-BEST_METRICS = [("clf", "auroc", max), ("reg", "nmae", min)]
+BEST_METRICS = [
+    ("clf", "auroc", max),
+    ("reg", "nmae", min),
+    ("mclf", "log_loss", min),
+]
 
 
 def setup_dist(num_workers: int = 0):
@@ -76,7 +81,7 @@ def eval_avg_metrics(
     bfs_width: int,
     prefer_latest: bool,
 ):
-    metric_names = {"clf": "auroc", "reg": "nmae"}
+    metric_names = {"clf": "auroc", "reg": "nmae", "mclf": "log_loss"}
     acc = {}
     for context_seed in seeds:
         evaluator.set_context(
@@ -91,6 +96,8 @@ def eval_avg_metrics(
             for _, prefix in nets_with_prefix:
                 key = (prefix, task.split, f"{task.db_name}/{task.table_name}", ctx)
                 p = preds_by_prefix[prefix].astype(np.float64)
+                if task.task_type == "mclf":
+                    p = softmax(p)
                 if key not in acc:
                     acc[key] = [labels, np.zeros_like(p), task]
                 acc[key][1] += p
@@ -137,6 +144,7 @@ def main(
     materialize_attn_masks: bool,
     loss_fn: str,
     load_ckpt_path: str | None,
+    delta_base_path: str | None,
     db_task_list: list[tuple[str, str]] | str,
     train_splits: list[str],
     pre_dir: str,
@@ -274,6 +282,20 @@ def main(
         )
         log(out_dir=out_dir)
 
+    train_init_tic = time.time()
+    train_tasks = get_tasks(pre_dir, db_task_list, tuple(train_splits))
+    num_classes = None
+    if loss_fn == "ce":
+        mclf_counts = {
+            t.num_classes
+            for t in train_tasks
+            if t.task_type == "mclf" and t.num_classes is not None
+        }
+        assert len(mclf_counts) == 1, (
+            f"loss_fn='ce' requires multiclass train tasks with a single class count, got {mclf_counts}"
+        )
+        num_classes = next(iter(mclf_counts))
+
     def build_net():
         return (
             RelationalTransformer(
@@ -285,6 +307,7 @@ def main(
                 compile=compile,
                 materialize_attn_masks=materialize_attn_masks,
                 loss_fn=loss_fn,
+                num_classes=num_classes,
             )
             .to(device)
             .to(torch.bfloat16)
@@ -331,8 +354,10 @@ def main(
     adamw_decayed = [p for n, p in named if not _is_muon(n, p) and _is_decayed(n, p)]
     adamw_plain = [p for n, p in named if not _is_muon(n, p) and not _is_decayed(n, p)]
     assert optimizer in ("muon", "adamw"), f"optimizer={optimizer!r}"
-    assert not delta_finetune or load_ckpt_path is not None, (
-        "delta_finetune has nothing to be a delta of without load_ckpt_path"
+    assert not delta_finetune or (
+        load_ckpt_path is not None or delta_base_path is not None
+    ), (
+        "delta_finetune has nothing to be a delta of without load_ckpt_path or delta_base_path"
     )
     opt_wd = 0.0 if delta_finetune else wd
     adamw_kwargs = {
@@ -392,7 +417,27 @@ def main(
     resume_path = out_dir / "resume.pt"
     if load_ckpt_path is not None and not resume_path.exists():
         _, ckpt_path = resolve_checkpoint(load_ckpt_path)
-        raw_net.load_state_dict(load_model(ckpt_path))
+        ckpt_sd = load_model(ckpt_path)
+        if num_classes is not None:
+            allowed_missing = {
+                "dec_dict.multiclass.weight",
+                "dec_dict.multiclass.bias",
+                "enc_dict.multiclass.weight",
+            }
+            incompat = raw_net.load_state_dict(ckpt_sd, strict=False)
+            bad_missing = set(incompat.missing_keys) - allowed_missing
+            assert not bad_missing and not incompat.unexpected_keys, (
+                f"checkpoint mismatch: missing={incompat.missing_keys}, unexpected={incompat.unexpected_keys}"
+            )
+            if (
+                "dec_dict.multiclass.weight" in incompat.missing_keys
+                and ckpt_sd.get("dec_dict.text.weight") is not None
+                and float(ckpt_sd["dec_dict.text.weight"].abs().max()) == 0.0
+            ):
+                with torch.no_grad():
+                    raw_net.mask_embs["text"].copy_(raw_net.mask_embs["number"])
+        else:
+            raw_net.load_state_dict(ckpt_sd)
         net_to_master()
         if is_main:
             log(warm_started_from=load_ckpt_path)
@@ -406,10 +451,14 @@ def main(
 
     delta_base = None
     if delta_finetune:
-        _, base_path = resolve_checkpoint(load_ckpt_path)
+        _, base_path = resolve_checkpoint(delta_base_path or load_ckpt_path)
         base_sd = load_model(base_path)
         delta_base = {
-            n: base_sd[n].to(p.device, torch.float32)
+            n: (
+                base_sd[n].to(p.device, torch.float32)
+                if n in base_sd and base_sd[n].shape == p.shape
+                else torch.zeros_like(p, dtype=torch.float32)
+            )
             for n, p in master.items()
             if _is_decayed(n, p)
         }
@@ -453,8 +502,6 @@ def main(
             )
 
     data_seed = seed
-    train_init_tic = time.time()
-    train_tasks = get_tasks(pre_dir, db_task_list, tuple(train_splits))
     train_ds = TrainDataset(
         tasks=train_tasks,
         pre_dir=pre_dir,
@@ -610,21 +657,24 @@ def main(
     signal.signal(signal.SIGUSR1, _on_signal)
 
     if is_main:
+        model_cfg = {
+            "num_blocks": num_blocks,
+            "d_model": d_model,
+            "d_text": d_text,
+            "num_heads": num_heads,
+            "d_ff": d_ff,
+            "materialize_attn_masks": materialize_attn_masks,
+            "loss_fn": loss_fn,
+        }
+        if num_classes is not None:
+            model_cfg["num_classes"] = num_classes
         (out_dir / "config.json").write_text(
             json.dumps(
                 {
                     "embedder": embedder,
                     "d_text": d_text,
                     "checkpoint_file": "model.safetensors",
-                    "model": {
-                        "num_blocks": num_blocks,
-                        "d_model": d_model,
-                        "d_text": d_text,
-                        "num_heads": num_heads,
-                        "d_ff": d_ff,
-                        "materialize_attn_masks": materialize_attn_masks,
-                        "loss_fn": loss_fn,
-                    },
+                    "model": model_cfg,
                 },
                 indent=2,
             )
@@ -674,11 +724,15 @@ def main(
         live = out_dir / f"steps={step}.safetensors"
         save_model(raw_net.state_dict(), live, metadata={"step": step})
         publish_latest(live, "latest.safetensors")
-        if swa is not None and swa.n > 0:
-            swa.sync_to(swa_net.named_parameters())
+        if swa is not None and (swa.n > 0 or (step == 0 and can_select_init_model)):
+            if swa.n > 0:
+                swa.sync_to(swa_net.named_parameters())
+                swa_sd = swa_net.state_dict()
+            else:
+                swa_sd = raw_net.state_dict()
             swa_ckpt = out_dir / f"swa_steps={step}.safetensors"
             save_model(
-                swa_net.state_dict(),
+                swa_sd,
                 swa_ckpt,
                 metadata={"step": step, "swa_n": swa.n},
             )

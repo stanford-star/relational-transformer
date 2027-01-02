@@ -34,7 +34,7 @@ def rustler(*, database: str, raw_dir: str, out_dir: str, source: str) -> None:
     )
 
     started = time.monotonic()
-    run_rustler_pre(raw, out_root, source=source, skip_tasks=False)
+    run_rustler_pre(raw, out_root, source=source, skip_tasks=False, base_pre_dir=None)
     print(f"{database}: rustler {time.monotonic() - started:.0f}s", flush=True)
 
 

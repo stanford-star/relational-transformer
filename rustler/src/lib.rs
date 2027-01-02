@@ -5,7 +5,7 @@ pub mod fly;
 mod pre;
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, out_dir, *, source=None, skip_tasks=false, skip_db=false))]
+#[pyo3(signature = (dataset_dir, out_dir, *, source=None, skip_tasks=false, skip_db=false, base_pre_dir=None))]
 fn preprocess(
     py: Python<'_>,
     dataset_dir: String,
@@ -13,6 +13,7 @@ fn preprocess(
     source: Option<String>,
     skip_tasks: bool,
     skip_db: bool,
+    base_pre_dir: Option<String>,
 ) -> PyResult<()> {
     py.allow_threads(move || {
         pre::main(pre::Cli {
@@ -21,6 +22,7 @@ fn preprocess(
             source,
             skip_tasks,
             skip_db,
+            base_pre_dir,
         })
     });
     Ok(())

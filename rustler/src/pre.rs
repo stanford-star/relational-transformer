@@ -1,4 +1,6 @@
-use crate::common::{Adj, Edge, Node, Offsets, SemType, TableInfo, TableType};
+use crate::common::{
+    Adj, ArchivedAdj, ArchivedOffsets, Edge, Node, Offsets, SemType, TableInfo, TableType,
+};
 use chrono::{NaiveDate, NaiveDateTime};
 use clap::Parser;
 use glob::glob;
@@ -9,10 +11,9 @@ use rand::rngs::StdRng;
 use rkyv::rancor::Error;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasherDefault, DefaultHasher};
-use std::io::BufWriter;
-use std::io::{Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -101,6 +102,8 @@ struct TaskManifest {
     label_time_col: Option<String>,
     #[serde(default)]
     seed_col: Option<String>,
+    #[serde(default)]
+    classes: Vec<String>,
 
     #[serde(default)]
     remove_columns: Vec<(String, String)>,
@@ -403,6 +406,45 @@ pub struct Cli {
 
     #[arg(long)]
     pub source: Option<String>,
+
+    #[arg(long)]
+    pub base_pre_dir: Option<String>,
+}
+
+fn anyvalue_to_class_str(v: &AnyValue) -> Option<String> {
+    match v {
+        AnyValue::Null => None,
+        AnyValue::String(s) => Some(s.to_string()),
+        AnyValue::StringOwned(s) => Some(s.to_string()),
+        AnyValue::Boolean(x) => Some(x.to_string()),
+        AnyValue::Int8(x) => Some(x.to_string()),
+        AnyValue::Int16(x) => Some(x.to_string()),
+        AnyValue::Int32(x) => Some(x.to_string()),
+        AnyValue::Int64(x) => Some(x.to_string()),
+        AnyValue::UInt8(x) => Some(x.to_string()),
+        AnyValue::UInt16(x) => Some(x.to_string()),
+        AnyValue::UInt32(x) => Some(x.to_string()),
+        AnyValue::UInt64(x) => Some(x.to_string()),
+        AnyValue::Float32(x) => {
+            if !x.is_finite() {
+                None
+            } else if x.fract() == 0.0 {
+                Some((*x as i64).to_string())
+            } else {
+                Some(x.to_string())
+            }
+        }
+        AnyValue::Float64(x) => {
+            if !x.is_finite() {
+                None
+            } else if x.fract() == 0.0 {
+                Some((*x as i64).to_string())
+            } else {
+                Some(x.to_string())
+            }
+        }
+        other => Some(other.to_string()),
+    }
 }
 
 struct ReadSpec {
@@ -438,36 +480,169 @@ pub fn main(cli: Cli) {
     let mut label_time_tables: BTreeSet<String> = BTreeSet::new();
     let mut has_node_seeds = false;
 
-    let mut db_specs: Vec<ReadSpec> = Vec::new();
-    for entry in glob(&format!("{}/db/*.parquet", dataset_dir.display())).unwrap() {
-        let path = entry.unwrap();
-        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
-        let spec = manifest.tables.get(&stem).cloned().unwrap_or_else(|| {
-            eprintln!(
-                "warning: table {:?} not in manifest; treating as relation-free",
-                stem
-            );
-            TableSpec::default()
-        });
-        db_specs.push(ReadSpec {
-            path,
-            table_name: stem,
-            table_type: TableType::Db,
-            pcol_name: spec.pkey,
-            fcol_name_to_ptable_name: spec.fkeys,
-            tcol_name: spec.time_col,
-            target_col: None,
-            label_time_col: None,
-            seed_col: None,
-            skip_cols: HashSet::new(),
-        });
+    struct BasePre {
+        dir: PathBuf,
+        num_db_tables: usize,
+        num_nodes: i64,
+        max_f2p_nbrs: usize,
+        dt_mean: f64,
+        dt_std: f64,
+        dt_cnt: usize,
+        table_info: HashMap<String, TableInfo>,
+        text_vec: Vec<String>,
+        column_index: HashMap<String, i32>,
+        offsets: Vec<i64>,
+        p2f_adj: Adj,
+        timestamps_us: Vec<i64>,
     }
-    db_specs.sort_by(|a, b| a.path.cmp(&b.path));
-    let num_db_tables = db_specs.len();
-    specs.extend(db_specs);
+
+    let base_pre: Option<BasePre> = cli.base_pre_dir.as_deref().map(|base_str| {
+        let dir = PathBuf::from(base_str);
+        let base_meta: serde_json::Value =
+            serde_json::from_reader(BufReader::new(fs::File::open(dir.join("meta.json")).unwrap()))
+                .unwrap();
+        assert_eq!(
+            base_meta["num_task_tables"].as_u64().unwrap_or(0),
+            0,
+            "base_pre_dir {} must be preprocessed with skip_tasks=true",
+            dir.display()
+        );
+        if let Some(arr) = base_meta
+            .get("label_time_tables")
+            .and_then(|v| v.as_array())
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    label_time_tables.insert(s.to_string());
+                }
+            }
+        }
+        let table_info: HashMap<String, TableInfo> = serde_json::from_reader(BufReader::new(
+            fs::File::open(dir.join("table_info.json")).unwrap(),
+        ))
+        .unwrap();
+        let text_vec: Vec<String> =
+            serde_json::from_reader(BufReader::new(fs::File::open(dir.join("text.json")).unwrap()))
+                .unwrap();
+        let column_index: HashMap<String, i32> = serde_json::from_reader(BufReader::new(
+            fs::File::open(dir.join("column_index.json")).unwrap(),
+        ))
+        .unwrap();
+        let mut off_bytes = Vec::new();
+        BufReader::new(fs::File::open(dir.join("offsets.rkyv")).unwrap())
+            .read_to_end(&mut off_bytes)
+            .unwrap();
+        let offsets = rkyv::deserialize::<Offsets, Error>(
+            rkyv::access::<ArchivedOffsets, Error>(&off_bytes).unwrap(),
+        )
+        .unwrap()
+        .offsets;
+        let mut adj_bytes = Vec::new();
+        BufReader::new(fs::File::open(dir.join("p2f_adj.rkyv")).unwrap())
+            .read_to_end(&mut adj_bytes)
+            .unwrap();
+        let p2f_adj = rkyv::deserialize::<Adj, Error>(
+            rkyv::access::<ArchivedAdj, Error>(&adj_bytes).unwrap(),
+        )
+        .unwrap();
+        let mut ts_bytes = Vec::new();
+        BufReader::new(fs::File::open(dir.join("timestamps_us.bin")).unwrap())
+            .read_to_end(&mut ts_bytes)
+            .unwrap();
+        assert_eq!(
+            ts_bytes.len() % 8,
+            0,
+            "base_pre_dir {} timestamps_us.bin has non-multiple-of-8 length {}",
+            dir.display(),
+            ts_bytes.len()
+        );
+        let timestamps_us: Vec<i64> = ts_bytes
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let num_nodes = timestamps_us.len() as i64;
+        assert_eq!(
+            offsets.len(),
+            num_nodes as usize + 1,
+            "base_pre_dir {} offsets.rkyv len {} does not match {} nodes",
+            dir.display(),
+            offsets.len(),
+            num_nodes
+        );
+        assert_eq!(
+            p2f_adj.adj.len(),
+            num_nodes as usize,
+            "base_pre_dir {} p2f_adj.rkyv len {} does not match {} nodes",
+            dir.display(),
+            p2f_adj.adj.len(),
+            num_nodes
+        );
+        let num_db_tables = base_meta["num_db_tables"].as_u64().unwrap_or(0) as usize;
+        let max_f2p_nbrs = base_meta["max_f2p_nbrs"].as_u64().unwrap_or(0) as usize;
+        let dt_mean = base_meta["dt_mean"].as_f64().unwrap_or(0.0);
+        let dt_std = base_meta["dt_std"].as_f64().unwrap_or(1.0);
+        let dt_cnt = base_meta["dt_cnt"].as_u64().unwrap_or(0) as usize;
+        BasePre {
+            dir,
+            num_db_tables,
+            num_nodes,
+            max_f2p_nbrs,
+            dt_mean,
+            dt_std,
+            dt_cnt,
+            table_info,
+            text_vec,
+            column_index,
+            offsets,
+            p2f_adj,
+            timestamps_us,
+        }
+    });
+
+    let num_db_tables = if let Some(ref bp) = base_pre {
+        bp.num_db_tables
+    } else {
+        let mut db_specs: Vec<ReadSpec> = Vec::new();
+        for entry in glob(&format!("{}/db/*.parquet", dataset_dir.display())).unwrap() {
+            let path = entry.unwrap();
+            let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+            let spec = manifest.tables.get(&stem).cloned().unwrap_or_else(|| {
+                eprintln!(
+                    "warning: table {:?} not in manifest; treating as relation-free",
+                    stem
+                );
+                TableSpec::default()
+            });
+            db_specs.push(ReadSpec {
+                path,
+                table_name: stem,
+                table_type: TableType::Db,
+                pcol_name: spec.pkey,
+                fcol_name_to_ptable_name: spec.fkeys,
+                tcol_name: spec.time_col,
+                target_col: None,
+                label_time_col: None,
+                seed_col: None,
+                skip_cols: HashSet::new(),
+            });
+        }
+        db_specs.sort_by(|a, b| a.path.cmp(&b.path));
+        let n = db_specs.len();
+        specs.extend(db_specs);
+        n
+    };
 
     let mut num_task_tables = 0usize;
 
+    struct MclfTaskSpec {
+        task_name: String,
+        kind: Option<String>,
+        entity_table: Option<String>,
+        target_col: String,
+        explicit_classes: Vec<String>,
+    }
+
+    let mut mclf_specs: Vec<MclfTaskSpec> = Vec::new();
     let mut tasks_meta: Vec<serde_json::Value> = Vec::new();
     if !cli.skip_tasks {
         let mut task_specs: Vec<ReadSpec> = Vec::new();
@@ -488,6 +663,17 @@ pub fn main(cli: Cli) {
             }
             if tm.seed_col.is_some() {
                 has_node_seeds = true;
+            }
+            if tm.task_type.as_deref() == Some("multiclass_classification")
+                && let Some(ref tc) = tm.target_col
+            {
+                mclf_specs.push(MclfTaskSpec {
+                    task_name: task_name.clone(),
+                    kind: tm.kind.clone(),
+                    entity_table: tm.entity_table.clone(),
+                    target_col: tc.clone(),
+                    explicit_classes: tm.classes.clone(),
+                });
             }
             let fkeys = tm.fkeys();
             let skip_cols: HashSet<String> = tm
@@ -562,7 +748,8 @@ pub fn main(cli: Cli) {
     println!("reading tables...");
     let tic = Instant::now();
     let mut table_map = HashMap::with_hasher(BuildHasherDefault::<DefaultHasher>::new());
-    let mut num_rows_sum: i64 = 0;
+    let base_num_nodes: i64 = base_pre.as_ref().map(|b| b.num_nodes).unwrap_or(0);
+    let mut num_rows_sum: i64 = base_num_nodes;
     let mut num_cells_sum: i64 = 0;
 
     for spec in specs {
@@ -657,10 +844,105 @@ pub fn main(cli: Cli) {
     );
     println!("done in {:?}.", tic.elapsed());
 
+    let mut text_to_idx: HashMap<String, i32> = HashMap::new();
+    let mut column_name_to_idx: Vec<(String, i32)> = Vec::new();
+    if let Some(ref bp) = base_pre {
+        for (idx, s) in bp.text_vec.iter().enumerate() {
+            text_to_idx.insert(s.clone(), idx as i32);
+        }
+        for (k, &v) in &bp.column_index {
+            column_name_to_idx.push((k.clone(), v));
+        }
+    }
+
+    struct MclfMapping {
+        class_to_idx: HashMap<String, i32>,
+        class_text_idxs: Vec<i32>,
+    }
+
+    let mut mclf_targets: HashMap<(String, String), MclfMapping> = HashMap::new();
+    let mut mclf_meta_by_task: HashMap<String, (Vec<String>, Vec<i32>)> = HashMap::new();
+    for ms in &mclf_specs {
+        let classes: Vec<String> = if !ms.explicit_classes.is_empty() {
+            ms.explicit_classes.clone()
+        } else {
+            let mut uniq: HashSet<String> = HashSet::new();
+            if let Some(t) = table_map.get(&(ms.task_name.clone(), TableType::Train))
+                && let Ok(c) = t.df.column(&ms.target_col)
+            {
+                for v in c.as_materialized_series().iter() {
+                    if let Some(s) = anyvalue_to_class_str(&v) {
+                        uniq.insert(s);
+                    }
+                }
+            } else if let Some(ref et) = ms.entity_table
+                && let Some(t) = table_map.get(&(et.clone(), TableType::Db))
+                && let Ok(c) = t.df.column(&ms.target_col)
+            {
+                for v in c.as_materialized_series().iter() {
+                    if let Some(s) = anyvalue_to_class_str(&v) {
+                        uniq.insert(s);
+                    }
+                }
+            }
+            let mut v: Vec<String> = uniq.into_iter().collect();
+            v.sort();
+            v
+        };
+        assert!(
+            classes.len() >= 2,
+            "multiclass task {} requires at least 2 classes, got {:?}",
+            ms.task_name,
+            classes
+        );
+        let mut class_to_idx = HashMap::new();
+        let mut class_text_idxs = Vec::with_capacity(classes.len());
+        for (ci, cname) in classes.iter().enumerate() {
+            let l = text_to_idx.len() as i32;
+            let tidx = *text_to_idx.entry(cname.clone()).or_insert_with(|| l);
+            let prev = class_to_idx.insert(cname.clone(), ci as i32);
+            assert!(
+                prev.is_none(),
+                "duplicate class {:?} in multiclass task {}",
+                cname,
+                ms.task_name
+            );
+            class_text_idxs.push(tidx);
+        }
+        mclf_targets.insert(
+            (ms.task_name.clone(), ms.target_col.clone()),
+            MclfMapping {
+                class_to_idx: class_to_idx.clone(),
+                class_text_idxs: class_text_idxs.clone(),
+            },
+        );
+        if ms.kind.as_deref() == Some("autocomplete")
+            && let Some(ref et) = ms.entity_table
+        {
+            mclf_targets.insert(
+                (et.clone(), ms.target_col.clone()),
+                MclfMapping {
+                    class_to_idx,
+                    class_text_idxs: class_text_idxs.clone(),
+                },
+            );
+        }
+        mclf_meta_by_task.insert(ms.task_name.clone(), (classes, class_text_idxs));
+    }
+    for tm in &mut tasks_meta {
+        if let Some(tname) = tm["name"].as_str()
+            && let Some((classes, class_text_idxs)) = mclf_meta_by_task.get(tname)
+        {
+            tm["classes"] = serde_json::json!(classes);
+            tm["class_text_idxs"] = serde_json::json!(class_text_idxs);
+        }
+    }
+
     println!("computing column stats...");
     let tic = Instant::now();
-    let mut dt_cnt: usize = 0;
-    let mut dt_mean: f64 = 0.0;
+    let use_base_dt = base_pre.as_ref().is_some_and(|b| b.dt_cnt > 1);
+    let mut dt_cnt: usize = base_pre.as_ref().map(|b| b.dt_cnt).unwrap_or(0);
+    let mut dt_mean: f64 = base_pre.as_ref().map(|b| b.dt_mean).unwrap_or(0.0);
     let mut dt_m2: f64 = 0.0;
 
     let mut ordered_keys: Vec<(String, TableType)> = table_map.keys().cloned().collect();
@@ -698,7 +980,8 @@ pub fn main(cli: Cli) {
             let cname = col.name().as_str();
             let hidden = table.label_time_col.as_deref() == Some(cname)
                 || table.seed_col.as_deref() == Some(cname)
-                || table.skip_cols.contains(cname);
+                || table.skip_cols.contains(cname)
+                || mclf_targets.contains_key(&(table.table_name.clone(), cname.to_string()));
             if hidden {
                 table.col_stats.push(ColStat {
                     mean: 0.0,
@@ -742,22 +1025,24 @@ pub fn main(cli: Cli) {
                     table.col_stats.push(ColStat { mean, std });
                 }
                 DataType::Datetime(u, _) => {
-                    let col = if *u != TimeUnit::Nanoseconds {
-                        col.cast(&DataType::Datetime(TimeUnit::Nanoseconds, None))
-                            .unwrap()
-                    } else {
-                        col.clone()
-                    };
-                    assert!(*col.dtype() == DataType::Datetime(TimeUnit::Nanoseconds, None));
-                    let col = col.cast(&DataType::Float64).unwrap().drop_nulls();
-                    let col = col.filter(&col.is_not_nan().unwrap()).unwrap();
-                    for x in col.iter() {
-                        let AnyValue::Float64(f) = x else { panic!() };
-                        dt_cnt += 1;
-                        let delta = f - dt_mean;
-                        dt_mean += delta / dt_cnt as f64;
-                        let delta2 = f - dt_mean;
-                        dt_m2 += delta * delta2;
+                    if !use_base_dt {
+                        let col = if *u != TimeUnit::Nanoseconds {
+                            col.cast(&DataType::Datetime(TimeUnit::Nanoseconds, None))
+                                .unwrap()
+                        } else {
+                            col.clone()
+                        };
+                        assert!(*col.dtype() == DataType::Datetime(TimeUnit::Nanoseconds, None));
+                        let col = col.cast(&DataType::Float64).unwrap().drop_nulls();
+                        let col = col.filter(&col.is_not_nan().unwrap()).unwrap();
+                        for x in col.iter() {
+                            let AnyValue::Float64(f) = x else { panic!() };
+                            dt_cnt += 1;
+                            let delta = f - dt_mean;
+                            dt_mean += delta / dt_cnt as f64;
+                            let delta2 = f - dt_mean;
+                            dt_m2 += delta * delta2;
+                        }
                     }
                     table.col_stats.push(ColStat {
                         mean: 0.0,
@@ -772,8 +1057,12 @@ pub fn main(cli: Cli) {
         }
     }
 
-    let dt_std = if dt_cnt > 1 {
-        (dt_m2 / dt_cnt as f64).sqrt()
+    let dt_std = if use_base_dt {
+        let s = base_pre.as_ref().unwrap().dt_std;
+        if s == 0.0 { 1.0 } else { s }
+    } else if dt_cnt > 1 {
+        let s = (dt_m2 / dt_cnt as f64).sqrt();
+        if s == 0.0 { 1.0 } else { s }
     } else {
         1.0
     };
@@ -801,18 +1090,52 @@ pub fn main(cli: Cli) {
             .template(PBAR_TEMPLATE)
             .unwrap(),
     );
-    let mut text_to_idx = HashMap::new();
-    let mut column_name_to_idx: Vec<(String, i32)> = Vec::new();
-    let mut node_vec = (0..num_rows_sum)
+    let new_nodes_count = (num_rows_sum - base_num_nodes) as usize;
+    let mut node_vec = (0..new_nodes_count)
         .map(|_| Node::default())
         .collect::<Vec<_>>();
-    let mut p2f_adj = Adj {
-        adj: vec![Vec::new(); num_rows_sum as usize],
+    let mut p2f_adj = if let Some(ref bp) = base_pre {
+        let mut adj = Vec::with_capacity(num_rows_sum as usize);
+        adj.extend(bp.p2f_adj.adj.iter().cloned());
+        adj.resize_with(num_rows_sum as usize, Vec::new);
+        Adj { adj }
+    } else {
+        Adj {
+            adj: vec![Vec::new(); num_rows_sum as usize],
+        }
     };
-    let mut timestamps_us = vec![i64::MIN; num_rows_sum as usize];
-    let mut label_times_us = vec![i64::MIN; num_rows_sum as usize];
+    let mut touched_parents: HashSet<usize> = HashSet::new();
+    let mut timestamps_us = if let Some(ref bp) = base_pre {
+        let mut v = Vec::with_capacity(num_rows_sum as usize);
+        v.extend_from_slice(&bp.timestamps_us);
+        v.resize(num_rows_sum as usize, i64::MIN);
+        v
+    } else {
+        vec![i64::MIN; num_rows_sum as usize]
+    };
+    let mut label_times_us = if let Some(ref bp) = base_pre {
+        let mut v = Vec::with_capacity(num_rows_sum as usize);
+        v.extend_from_slice(&bp.timestamps_us);
+        v.resize(num_rows_sum as usize, i64::MIN);
+        v
+    } else {
+        vec![i64::MIN; num_rows_sum as usize]
+    };
     let mut node_is_same_horizon = vec![false; num_rows_sum as usize];
     let mut node_seeds = vec![0u64; num_rows_sum as usize];
+    let mut db_parent_offsets: HashMap<String, i64> = HashMap::new();
+    if let Some(ref bp) = base_pre {
+        for (k, info) in &bp.table_info {
+            if let Some(tname) = k.strip_suffix(":Db") {
+                db_parent_offsets.insert(tname.to_string(), info.node_idx_offset as i64);
+            }
+        }
+    }
+    for ((tname, ttype), t) in &table_map {
+        if *ttype == TableType::Db {
+            db_parent_offsets.insert(tname.clone(), t.node_idx_offset);
+        }
+    }
 
     for key in &ordered_keys {
         let (_, table_type) = key;
@@ -859,7 +1182,8 @@ pub fn main(cli: Cli) {
             let node_idx =
                 i32::try_from(table.node_idx_offset + r as i64).expect("node index overflow");
             let idx = node_idx as usize;
-            let node = &mut node_vec[idx];
+            let local_idx = (node_idx as i64 - base_num_nodes) as usize;
+            let node = &mut node_vec[local_idx];
             node.is_task_node = !is_db;
             node.node_idx = node_idx;
             node.table_name_idx = table_name_idx;
@@ -948,23 +1272,25 @@ pub fn main(cli: Cli) {
                     .fcol_name_to_ptable_name
                     .get(&col.name().to_string())
                     .unwrap();
-                let ptable = table_map
-                    .get(&(ptable_name.to_string(), TableType::Db))
+                let ptable_offset = *db_parent_offsets
+                    .get(ptable_name.as_str())
                     .unwrap_or_else(|| {
                         dbg!(ptable_name.to_string());
-                        dbg!(table_map.keys());
+                        dbg!(db_parent_offsets.keys());
                         panic!()
                     });
-                let ptable_offset = ptable.node_idx_offset;
+                let ptable_opt = table_map.get(&(ptable_name.to_string(), TableType::Db));
                 let l = text_to_idx.len() as i32;
                 let ptable_name_idx = *text_to_idx
                     .entry(ptable_name.to_string())
                     .or_insert_with(|| l);
-                let ptcol_rechunked = ptable
-                    .tcol_name
-                    .as_deref()
-                    .and_then(|c| ptable.df.column(c).ok())
-                    .map(|c| c.rechunk());
+                let ptcol_rechunked = ptable_opt
+                    .and_then(|pt| {
+                        pt.tcol_name
+                            .as_deref()
+                            .and_then(|c| pt.df.column(c).ok())
+                            .map(|c| c.rechunk())
+                    });
                 let ptcol_dt = ptcol_rechunked.as_ref().and_then(|c| c.datetime().ok());
                 for (r, val) in col.iter().enumerate() {
                     pbar.inc(1);
@@ -975,7 +1301,8 @@ pub fn main(cli: Cli) {
 
                     let node_idx = i32::try_from(table.node_idx_offset + r as i64)
                         .expect("node index overflow");
-                    let node = node_vec.get_mut(node_idx as usize).unwrap();
+                    let local_idx = (node_idx as i64 - base_num_nodes) as usize;
+                    let node = node_vec.get_mut(local_idx).unwrap();
                     let timestamp = node.timestamp;
 
                     for pval in parent_idxs {
@@ -983,11 +1310,25 @@ pub fn main(cli: Cli) {
                             .expect("parent node index overflow");
                         node.f2p_nbr_idxs.push(pnode_idx);
 
-                        let ptimestamp = ptcol_dt.and_then(|dt| dt.get(pval as usize)).map(|v| {
-                            v.div_euclid(1_000_000_000)
-                                .clamp(i32::MIN as i64, i32::MAX as i64)
-                                as i32
-                        });
+                        let ptimestamp = if ptable_opt.is_some() {
+                            ptcol_dt.and_then(|dt| dt.get(pval as usize)).map(|v| {
+                                v.div_euclid(1_000_000_000)
+                                    .clamp(i32::MIN as i64, i32::MAX as i64)
+                                    as i32
+                            })
+                        } else {
+                            let ts_us = timestamps_us[pnode_idx as usize];
+                            if ts_us == i64::MIN {
+                                None
+                            } else {
+                                Some(
+                                    ts_us
+                                        .div_euclid(1_000_000)
+                                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                                        as i32,
+                                )
+                            }
+                        };
 
                         let f2p_edge = Edge {
                             node_idx: pnode_idx,
@@ -1004,9 +1345,44 @@ pub fn main(cli: Cli) {
                             timestamp,
                         };
                         p2f_adj.adj[pnode_idx as usize].push(p2f_edge);
+                        touched_parents.insert(pnode_idx as usize);
                     }
                 }
 
+                continue;
+            }
+
+            if let Some(mclf) = mclf_targets.get(&(table.table_name.clone(), col.name().to_string()))
+            {
+                for (r, val) in col.iter().enumerate() {
+                    pbar.inc(1);
+                    let Some(s) = anyvalue_to_class_str(&val) else {
+                        continue;
+                    };
+                    let node_idx = i32::try_from(table.node_idx_offset + r as i64)
+                        .expect("node index overflow");
+                    let local_idx = (node_idx as i64 - base_num_nodes) as usize;
+                    let node = &mut node_vec[local_idx];
+                    node.is_task_node = table_type != &TableType::Db;
+                    node.node_idx = node_idx;
+                    node.table_name_idx = table_name_idx;
+
+                    let (class_idx, text_idx) = match mclf.class_to_idx.get(&s) {
+                        Some(&ci) => (ci, mclf.class_text_idxs[ci as usize]),
+                        None => {
+                            let l = text_to_idx.len() as i32;
+                            let tidx = *text_to_idx.entry(s).or_insert_with(|| l);
+                            (-1, tidx)
+                        }
+                    };
+                    node.boolean_values.push(0.0);
+                    node.number_values.push(0.0);
+                    node.text_values.push(text_idx);
+                    node.datetime_values.push(0.0);
+                    node.sem_types.push(SemType::Text);
+                    node.col_name_idxs.push(col_name_idx);
+                    node.class_value_idx.push(class_idx);
+                }
                 continue;
             }
 
@@ -1014,7 +1390,8 @@ pub fn main(cli: Cli) {
                 pbar.inc(1);
                 let node_idx =
                     i32::try_from(table.node_idx_offset + r as i64).expect("node index overflow");
-                let node = &mut node_vec[node_idx as usize];
+                let local_idx = (node_idx as i64 - base_num_nodes) as usize;
+                let node = &mut node_vec[local_idx];
                 node.is_task_node = table_type != &TableType::Db;
                 node.node_idx = node_idx;
                 node.table_name_idx = table_name_idx;
@@ -1130,7 +1507,18 @@ pub fn main(cli: Cli) {
 
     println!("writing out table info...");
     let tic = Instant::now();
-    let mut table_info_map = HashMap::new();
+    let mut table_info_map: HashMap<String, TableInfo> = HashMap::new();
+    if let Some(ref bp) = base_pre {
+        for (k, v) in &bp.table_info {
+            table_info_map.insert(
+                k.clone(),
+                TableInfo {
+                    node_idx_offset: v.node_idx_offset,
+                    num_nodes: v.num_nodes,
+                },
+            );
+        }
+    }
     for (table_key, table) in &table_map {
         let key = format!("{}:{:?}", table_key.0, table_key.1);
         table_info_map.insert(
@@ -1149,7 +1537,6 @@ pub fn main(cli: Cli) {
     println!("done in {:?}.", tic.elapsed());
 
     let tic = Instant::now();
-    let mut offsets = vec![0];
     let pbar = ProgressBar::new(node_vec.len() as u64).with_style(
         ProgressStyle::default_bar()
             .template(PBAR_TEMPLATE)
@@ -1157,9 +1544,20 @@ pub fn main(cli: Cli) {
     );
 
     println!("writing out nodes...");
-    let file = fs::File::create(format!("{}/nodes.rkyv", pre_path)).unwrap();
-    let mut writer = BufWriter::new(file);
-    let mut max_f2p_nbrs: usize = 0;
+    let nodes_out_path = format!("{}/nodes.rkyv", pre_path);
+    let mut offsets: Vec<i64>;
+    let mut writer = if let Some(ref bp) = base_pre {
+        fs::copy(bp.dir.join("nodes.rkyv"), &nodes_out_path).unwrap();
+        offsets = bp.offsets.clone();
+        let mut f = OpenOptions::new().append(true).open(&nodes_out_path).unwrap();
+        let pos = f.seek(std::io::SeekFrom::End(0)).unwrap() as i64;
+        assert_eq!(pos, *offsets.last().unwrap());
+        BufWriter::new(f)
+    } else {
+        offsets = vec![0];
+        BufWriter::new(fs::File::create(&nodes_out_path).unwrap())
+    };
+    let mut max_f2p_nbrs: usize = base_pre.as_ref().map(|b| b.max_f2p_nbrs).unwrap_or(0);
     for node in node_vec {
         max_f2p_nbrs = max_f2p_nbrs.max(node.f2p_nbr_idxs.len());
         let bytes = rkyv::to_bytes::<Error>(&node).unwrap();
@@ -1167,6 +1565,7 @@ pub fn main(cli: Cli) {
         offsets.push(writer.stream_position().unwrap() as i64);
         pbar.inc(1);
     }
+    writer.flush().unwrap();
     pbar.finish();
 
     println!("writing out offsets...");
@@ -1178,17 +1577,34 @@ pub fn main(cli: Cli) {
     let has_explicit_label_times = !label_time_tables.is_empty();
     println!("sorting p2f edges by timestamp...");
     let tic_sort = Instant::now();
-    for edges in &mut p2f_adj.adj {
-        if has_explicit_label_times {
-            edges.sort_by_key(|edge| {
-                let i = edge.node_idx as usize;
-                (label_times_us[i], node_is_same_horizon[i])
-            });
-        } else {
-            edges.sort_by_key(|edge| {
-                let i = edge.node_idx as usize;
-                (timestamps_us[i], node_is_same_horizon[i])
-            });
+    if base_pre.is_some() {
+        for &p in &touched_parents {
+            let edges = &mut p2f_adj.adj[p];
+            if has_explicit_label_times {
+                edges.sort_by_key(|edge| {
+                    let i = edge.node_idx as usize;
+                    (label_times_us[i], node_is_same_horizon[i])
+                });
+            } else {
+                edges.sort_by_key(|edge| {
+                    let i = edge.node_idx as usize;
+                    (timestamps_us[i], node_is_same_horizon[i])
+                });
+            }
+        }
+    } else {
+        for edges in &mut p2f_adj.adj {
+            if has_explicit_label_times {
+                edges.sort_by_key(|edge| {
+                    let i = edge.node_idx as usize;
+                    (label_times_us[i], node_is_same_horizon[i])
+                });
+            } else {
+                edges.sort_by_key(|edge| {
+                    let i = edge.node_idx as usize;
+                    (timestamps_us[i], node_is_same_horizon[i])
+                });
+            }
         }
     }
     println!("sorted p2f edges in {:?}", tic_sort.elapsed());
@@ -1234,6 +1650,9 @@ pub fn main(cli: Cli) {
         "num_nodes": num_rows_sum,
         "num_text_strings": num_text_strings,
         "max_f2p_nbrs": max_f2p_nbrs,
+        "dt_mean": dt_mean,
+        "dt_std": dt_std,
+        "dt_cnt": dt_cnt,
         "label_time_tables": label_time_tables,
         "tasks": tasks_meta,
         "files": {

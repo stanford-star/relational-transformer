@@ -382,6 +382,7 @@ struct Dataset {
     node_seeds_mmap: Option<Mmap>,
     label_time_tables: HashSet<String>,
     explicit_lt_table_name_idxs: Vec<i32>,
+    mclf_tables: HashSet<String>,
     meta_max_f2p_nbrs: Option<usize>,
     mmap_populated: bool,
 
@@ -478,6 +479,7 @@ pub struct Sampler {
 
     context_seed: u64,
     target_columns: Vec<i32>,
+    target_sem_types: Vec<i32>,
     columns_to_drop: Vec<Vec<i32>>,
 
     cutoff_timestamps: Vec<Option<i64>>,
@@ -809,6 +811,7 @@ impl Sampler {
         let (
             dataset_tuples,
             target_columns,
+            target_sem_types,
             columns_to_drop,
             cutoff_timestamps,
             table_ranges,
@@ -817,6 +820,7 @@ impl Sampler {
         ) = {
             let mut kept_tuples: Vec<(String, String, i32, i32)> = Vec::new();
             let mut kept_targets: Vec<i32> = Vec::new();
+            let mut kept_target_sem_types: Vec<i32> = Vec::new();
             let mut kept_drops: Vec<Vec<i32>> = Vec::new();
             let mut kept_cutoffs: Vec<Option<i64>> = Vec::new();
             let mut kept_ranges: Vec<(i32, i32)> = Vec::new();
@@ -827,6 +831,7 @@ impl Sampler {
                 let datasets_ref = &datasets;
                 let db = db_name.clone();
                 let table = table_name.clone();
+                let target_col = target_columns[i];
                 let compute = std::panic::AssertUnwindSafe(|| {
                     let dataset = datasets_ref.get(&db).unwrap_or_else(|| {
                         panic!("db {} was dropped (its files could not be loaded)", db)
@@ -855,7 +860,28 @@ impl Sampler {
                         && (range_start..range_end)
                             .map(|idx| dataset.node_vis_us(idx).unwrap_or(i64::MIN))
                             .is_sorted();
-                    ((range_start, range_end), is_sorted)
+                    let mut target_sem_type = if dataset.mclf_tables.contains(&table) {
+                        SemType::Text as i32
+                    } else {
+                        SemType::Number as i32
+                    };
+                    for nidx in range_start..range_end {
+                        let node = get_node(dataset, nidx);
+                        if let Some(pos) = node
+                            .col_name_idxs
+                            .iter()
+                            .position(|&c| i32::from(c) == target_col)
+                        {
+                            target_sem_type = match node.sem_types[pos] {
+                                ArchivedSemType::Boolean if !legacy_boolean => {
+                                    SemType::Number as i32
+                                }
+                                ref sem => sem.clone() as i32,
+                            };
+                            break;
+                        }
+                    }
+                    ((range_start, range_end), is_sorted, target_sem_type)
                 });
                 let result = if ignore_data_errors {
                     std::panic::catch_unwind(compute)
@@ -863,9 +889,10 @@ impl Sampler {
                     Ok(compute())
                 };
                 match result {
-                    Ok((range, is_sorted)) => {
+                    Ok((range, is_sorted, target_sem_type)) => {
                         kept_tuples.push(tuple);
                         kept_targets.push(target_columns[i]);
+                        kept_target_sem_types.push(target_sem_type);
                         kept_drops.push(columns_to_drop[i].clone());
                         kept_cutoffs.push(cutoff_timestamps[i]);
                         kept_ranges.push(range);
@@ -890,6 +917,7 @@ impl Sampler {
             (
                 kept_tuples,
                 kept_targets,
+                kept_target_sem_types,
                 kept_drops,
                 kept_cutoffs,
                 kept_ranges,
@@ -933,6 +961,7 @@ impl Sampler {
             shuffle_seed: StdRng::seed_from_u64(shuffle_seed).random(),
             context_seed: StdRng::seed_from_u64(context_seed).random(),
             target_columns,
+            target_sem_types,
             columns_to_drop,
             cutoff_timestamps,
             items_per_task,
@@ -1210,6 +1239,27 @@ impl Sampler {
             entries
         });
 
+        let mut mclf_tables: HashSet<String> = HashSet::new();
+        if let Some(tasks) = meta_json
+            .as_ref()
+            .and_then(|m| m.get("tasks"))
+            .and_then(|v| v.as_array())
+        {
+            for t in tasks {
+                if t.get("task_type").and_then(|v| v.as_str()) == Some("multiclass_classification")
+                {
+                    if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                        mclf_tables.insert(name.to_string());
+                    }
+                    if t.get("kind").and_then(|v| v.as_str()) == Some("autocomplete")
+                        && let Some(et) = t.get("entity_table").and_then(|v| v.as_str())
+                    {
+                        mclf_tables.insert(et.to_string());
+                    }
+                }
+            }
+        }
+
         let ds = Arc::new(Dataset {
             mmap,
             text_mmap,
@@ -1221,6 +1271,7 @@ impl Sampler {
             node_seeds_mmap,
             label_time_tables,
             explicit_lt_table_name_idxs,
+            mclf_tables,
             meta_max_f2p_nbrs,
             mmap_populated: mmap_populate,
             #[cfg(feature = "vecdb")]
@@ -1445,6 +1496,7 @@ impl Sampler {
         let db_name = &self.dataset_tuples[item.dataset_idx as usize].0;
         let dataset = &self.datasets[db_name];
         let target_column = self.target_columns[item.dataset_idx as usize];
+        let target_sem_type = self.target_sem_types[item.dataset_idx as usize];
         let columns_to_drop = &self.columns_to_drop[item.dataset_idx as usize];
         let cutoff = self.cutoff_timestamps[item.dataset_idx as usize];
 
@@ -1827,6 +1879,7 @@ impl Sampler {
                 cell_i,
                 target_node_idx,
                 target_column,
+                target_sem_type,
                 &mut rng,
                 &mut seq_i,
                 slices,
@@ -1955,6 +2008,7 @@ impl Sampler {
         cell_i: usize,
         target_node_idx: i32,
         target_column: i32,
+        target_sem_type: i32,
         rng: &mut StdRng,
         seq_i: &mut usize,
         slices: &mut Slices,
@@ -1979,7 +2033,7 @@ impl Sampler {
             slices.class_value_idxs[*seq_i] = -1;
             slices.col_name_values[*seq_i * self.d_text..(*seq_i + 1) * self.d_text]
                 .copy_from_slice(get_text_emb(dataset, target_column, self.d_text));
-            slices.sem_types[*seq_i] = SemType::Number as i32;
+            slices.sem_types[*seq_i] = target_sem_type;
             slices.number_values[*seq_i] = bf16::ZERO;
             slices.datetime_values[*seq_i] = bf16::ZERO;
             slices.is_targets[*seq_i] = true;
